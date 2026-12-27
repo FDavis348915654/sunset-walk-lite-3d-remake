@@ -6,13 +6,17 @@ import * as W from "./world.js";
 import { SkySystem } from "./sky.js";
 import { TerrainSystem } from "./terrain.js";
 import { Vegetation, WIND } from "./vegetation.js";
-import { buildAvatar, poseAvatar, PeerViews, AmbientLife } from "./actors.js";
+import { buildAvatar, poseAvatar, PeerViews, AmbientLife, avatarMat } from "./actors.js";
 import { createAudio } from "./audio.js";
 import { createNet, EMOTES } from "./net.js";
 import { PostFX } from "./post.js";
 
+/* 启动计时探针（加载速度分析用）：__walk.boot() 可查各阶段耗时 */
+const BOOT = { t0: performance.now(), marks: [], firstFrame: 0, frames: 0 };
+const mark = (n) => { BOOT.marks.push([n, +(performance.now() - BOOT.t0).toFixed(1)]); };
+mark("module");
 const $ = (id) => document.getElementById(id);
-const VER = "v2.4.0";
+const VER = "v2.4.2";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -36,6 +40,7 @@ let vw = innerWidth, vh = innerHeight;
 let resScale = 1;   // 自适应分辨率系数（帧时间持续偏高时自动降内部分辨率，最低 0.70）
 /* 后期通道（HDR 缓冲 → 泛光 + 太阳光柱 + 色调映射 + 调色）；WebGL2 下 HalfFloat 缓冲，不支持时回退 RGBA8 */
 const post = new PostFX(renderer, TOUCH);
+mark("renderer+post");
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.Fog(0xffffff, 130, 1180);
@@ -79,14 +84,22 @@ function save() {
 }
 
 const sky = new SkySystem(scene, camera, quality);
+mark("sky");
 const terrain = new TerrainSystem(scene);
+mark("terrain");
 const veg = new Vegetation(scene, { isPicked: (id) => picked.has(id), radius: TOUCH ? 2 : 3 });
+mark("veg");
 const peers = new PeerViews(scene);
 const life = new AmbientLife(scene, quality);
+mark("life");
 const audio = createAudio();
-const ownAvatar = buildAvatar();
-ownAvatar.group.visible = false;
-scene.add(ownAvatar.group);
+// 自己的小人只在俯视时可见 → 首次进入俯视才构建（buildAvatar 实测 ~38ms，不占启动关键路径）
+let ownAvatar = null;
+function ensureAvatar() {
+  if (!ownAvatar) { ownAvatar = buildAvatar(); ownAvatar.group.visible = false; scene.add(ownAvatar.group); mark("avatarLazy"); }
+  return ownAvatar;
+}
+mark("systems");
 
 /* ------------------------------ 状态 ------------------------------ */
 const cam = { x: 0, z: 0, yaw: 0, pitch: 0 };
@@ -207,7 +220,7 @@ function topTap(sx, sy) {
 
 /* ------------------------------ 按钮 / 面板 ------------------------------ */
 $("act").addEventListener("pointerdown", (e) => { e.preventDefault(); doInteract(); });
-$("bStart").addEventListener("click", () => {
+function beginGame(opts) {
   started = true; audio.init(); audio.resume(); if (muted) audio.setMuted(true);
   const q = new URLSearchParams(location.search);
   const z0 = q.has("z") ? +q.get("z") : 16 + Math.random() * 144;
@@ -216,9 +229,19 @@ $("bStart").addEventListener("click", () => {
   cam.yaw = q.has("yaw") ? +q.get("yaw") : Math.atan2(W.pathX(z0 + 140) - W.pathX(z0), 140);
   if (q.has("clock")) clock = +q.get("clock");
   if (q.has("top")) { topView = q.get("top") === "1"; drawViewBtn(); }
+  if (opts) {
+    if (opts.clock !== undefined) clock = opts.clock;
+    if (opts.z !== undefined) { cam.z = opts.z; cam.x = W.pathX(opts.z) + (opts.x || 0); }
+    if (opts.yaw !== undefined && opts.yaw !== null) cam.yaw = opts.yaw;
+    if (opts.pitch !== undefined) cam.pitch = opts.pitch;
+  }
   camGroundY = W.groundH(cam.x, cam.z); bobPhase = 0; bobY = 0; eyeH = 62; eyeTarget = 62;
   $("veil").classList.add("hide"); say("路在脚下，太阳在前面。", 5);
   setTimeout(() => { $("veil").style.display = "none"; }, 900);
+}
+$("bStart").addEventListener("click", () => {
+  if (!ready) { pendingStart = true; pendingOpts = null; $("bStart").textContent = "准备中…"; return; }   // 着色器还在并行编译，先排队
+  beginGame(null);
 });
 function togglePause() {
   paused = !paused; syncSettingsUI(); saveSettings();
@@ -614,14 +637,15 @@ function render(dt) {
   // 环境小生命
   life.update(dt, anim, cam, curSky, quality);
 
-  // 自己的小模型（只有俯视时可见）
-  ownAvatar.group.visible = topView && started;
-  if (ownAvatar.group.visible) {
+  // 自己的小模型（只有俯视时可见；首次进入俯视才构建）
+  if (topView && started) {
+    const av = ensureAvatar();
+    av.group.visible = true;
     const sitV = sitting ? (sitState === "down" ? sitT : sitState === "up" ? sitT : 1) : 0;
-    ownAvatar.group.position.set(cam.x, camGroundY, cam.z);
-    ownAvatar.group.rotation.y = cam.yaw;
-    poseAvatar(ownAvatar, walkAmt, bobPhase, sitV, anim);   // 与行走同频（去掉原来 ×3.2 的急促步频）
-  }
+    av.group.position.set(cam.x, camGroundY, cam.z);
+    av.group.rotation.y = cam.yaw;
+    poseAvatar(av, walkAmt, bobPhase, sitV, anim);   // 与行走同频（去掉原来 ×3.2 的急促步频）
+  } else if (ownAvatar) ownAvatar.group.visible = false;
 
   /* 光影后期参数：太阳屏幕位置 + 朝向 + 曝光（夜里略提，保住暗部可读） */
   _sunW.copy(activeCam.position).addScaledVector(skyInfo.sunDir, 1500);
@@ -659,12 +683,15 @@ function loop(now) {
   let dt = rawMs / 1000; last = now;
   if (!(dt > 0)) dt = 0.016;
   if (dt > 0.05) dt = 0.05;
+  if (!ready) return;   // 着色器还在 GPU 进程并行编译：主线程让出，界面（面纱/按钮）保持可点
   if (started && rawMs > 0 && rawMs < 200) adaptQuality(rawMs);
   const t0 = performance.now();
   update(dt);
   const t1 = performance.now();
   render(dt);
   const t2 = performance.now();
+  if (!BOOT.firstFrame) { BOOT.firstFrame = t2 - BOOT.t0; mark("firstFrame:progs=" + renderer.info.programs.length + ",scene=" + (post.stats && post.stats.msScene) + ",post=" + (post.stats && post.stats.msPost)); }
+  if (BOOT.frames < 6) { BOOT.frames++; mark("frame" + BOOT.frames + ":" + (t2 - t1).toFixed(1)); }
   // JS 主线程耗时（update + render 调用本身；GPU 异步完成不计入）
   frameMs.upd += (t1 - t0 - frameMs.upd) * 0.05;
   frameMs.rnd += (t2 - t1 - frameMs.rnd) * 0.05;
@@ -675,13 +702,58 @@ addEventListener("pagehide", () => { if (started) save(); });
 resize();
 // 初始化相机位置（未开始时也把世界摆好，出发时无缝衔接）
 cam.z = 40; cam.x = W.pathX(40); cam.yaw = Math.atan2(W.pathX(180) - W.pathX(40), 140); camGroundY = W.groundH(cam.x, cam.z);
+
+/* 启动流程（v2.4.2 加载提速）：
+   ① 先把初始视野的地形段 / 植被区块搭好（几十~百来毫秒，反正首帧也要）
+   ② renderer.compileAsync()：让 GPU 进程并行编译全部着色器程序——以前首帧同步编译要阻塞 1.6s+，
+      这段时间主线程被占死，面纱上的「开始散步」点了没反应
+   ③ 编译完成前 loop 直接让出主线程（不画、不跑 update）；面纱与按钮都能点，点了会排队
+   ④ 编译完成 → ready → 如果有排队的开始就立刻开始，随后正常出帧 */
+let ready = false, pendingStart = false, pendingOpts = null;
+terrain.update(cam.z);
+veg.update(cam.x, cam.z, 0);
+mark("warmWorld");
+(function prepareShaders() {
+  const r = renderer, canAsync = typeof r.compileAsync === "function";
+  let chain = Promise.resolve();
+  // 小人材质预热：自己小人首次切俯视才构建，这里先挂个空几何把它（Lambert+vertexColors）一起预编译，
+  // 免得第一次按 V 切俯视时卡 ~300ms 编译（坐标系/程序参数与真实小人一致）
+  const warmGeo = new THREE.BufferGeometry();
+  warmGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3), 3));
+  warmGeo.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(3), 3));
+  warmGeo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(3), 3));
+  const warmMesh = new THREE.Mesh(warmGeo, avatarMat());
+  warmMesh.visible = false; warmMesh.frustumCulled = false; scene.add(warmMesh);
+  try {
+    if (canAsync) {
+      // ★ 程序缓存键包含「当前渲染目标的输出色彩空间」：场景真正画进 post 的线性 HalfFloat 缓冲，
+      //   所以先把 RT 指到 post.target 再编译场景——否则编译出来的是画布(srgb)变体，真画时全部重编
+      //   （v2.4.2 实测：不设 RT 时 23 个程序白编、首帧又重编 23 个）。
+      r.setRenderTarget(post.target);
+      chain = r.compileAsync(scene, camera).catch(() => {}).then(() => {
+        r.setRenderTarget(null);
+        return r.compileAsync(post.scene, post.cam).catch(() => {});   // post 合成画到画布（srgb）
+      });
+    } else {
+      r.compile(scene, camera); r.setRenderTarget(null); r.compile(post.scene, post.cam);
+    }
+  } catch (e) { mark("compileErr"); r.setRenderTarget(null); }
+  const done = () => {
+    if (ready) return;
+    scene.remove(warmMesh); warmGeo.dispose();
+    ready = true; mark("compiled:" + renderer.info.programs.length);
+    last = performance.now();
+    if (pendingStart) { pendingStart = false; const o = pendingOpts; pendingOpts = null; beginGame(o); }
+  };
+  chain.then(done, done);
+})();
 requestAnimationFrame(loop);
 
 /* ------------------------------ 自动化测试钩子 ------------------------------ */
 window.__walk = {
   get state() {
     return {
-      ready: true, started, clock, x: cam.x, z: cam.z, yaw: cam.yaw, pitch: cam.pitch, topView, sitting, sitState,
+      ready, started, clock, x: cam.x, z: cam.z, yaw: cam.yaw, pitch: cam.pitch, topView, sitting, sitState,
       paused, autoWalk, dist: distTotal, steps, found: Object.keys(found).length, picked: picked.size,
       nearBench: nearBench ? { x: nearBench.x, z: nearBench.z, a: nearBench.a } : null,
       seats: nearBench ? occupiedSeatSlots(nearBench) : null,
@@ -691,6 +763,7 @@ window.__walk = {
     };
   },
   start(opts = {}) {
+    if (!ready) { pendingStart = true; pendingOpts = opts || {}; return; }
     $("bStart").click();
     if (opts.clock !== undefined) clock = opts.clock;
     if (opts.z !== undefined) { cam.z = opts.z; cam.x = W.pathX(opts.z) + (opts.x || 0); camGroundY = W.groundH(cam.x, cam.z); }
@@ -723,6 +796,10 @@ window.__walk = {
     };
   },
   post,
+  boot() {
+    const nav = performance.getEntriesByType("navigation")[0] || {};
+    return { now: +performance.now().toFixed(0), t0: +BOOT.t0.toFixed(1), firstFrame: +BOOT.firstFrame.toFixed(1), marks: BOOT.marks, dcl: nav.domContentLoadedEventEnd, load: nav.loadEventEnd, respEnd: nav.responseEnd };
+  },
   get activeCam() { return activeCam; },
   resetPerf() { frameMs.maxJs = 0; },
   /** 同步压测：连续渲染 n 帧并 gl.finish()，返回平均每帧毫秒（绕过 rAF 节流，含 GPU 等待） */

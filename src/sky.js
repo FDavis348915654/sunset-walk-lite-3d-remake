@@ -129,6 +129,49 @@ function buildRidge(radius, baseAngle, ampAngle, cycles, seed, segments) {
   return geo;
 }
 
+/** 可无缝平铺的值噪声 fbm 贴图（RGBA 四通道各一组不同基频/种子的 fbm，值域归一到 0..1）。
+ *  ★ 云必须在片元里采样贴图，不能现算 hash21：手机 fragment 若跑在 mediump，`p*127.1` 会把小数位全抹掉，
+ *    噪声格退化成一块块方形色斑（v2.4.1 修）。贴图采样精度稳定，还省 ALU（每像素 ~12 次采样 vs 约 60 次 hash）。 */
+function cloudNoiseTex(size = 256) {
+  const data = new Uint8Array(size * size * 4);
+  const chans = [
+    { seed: 11, oct: [[4, 0.50], [8, 0.27], [16, 0.15], [32, 0.08]] },    // R：云的大形
+    { seed: 23, oct: [[8, 0.50], [16, 0.28], [32, 0.15], [64, 0.07]] },   // G：边缘细节
+    { seed: 37, oct: [[6, 0.45], [12, 0.28], [24, 0.17], [48, 0.10]] }    // B：卷云细丝
+  ];   // 只用 RGB 三通道（A 空着，少算 1/4 的烘焙时间）
+  const px = new Float32Array(size * size);
+  for (let ch = 0; ch < 3; ch++) {
+    const { seed, oct } = chans[ch];
+    px.fill(0);
+    oct.forEach(([P, w], oi) => {
+      const r = mulberry(seed * 131 + oi * 977 + P * 7);
+      const tab = new Float32Array(P * P);
+      for (let i = 0; i < P * P; i++) tab[i] = r();
+      const f = P / size;
+      for (let y = 0; y < size; y++) {
+        const fy = y * f, iy = Math.floor(fy), ty = fy - iy, sy = ty * ty * (3 - 2 * ty);
+        const y0 = (iy % P) * P, y1 = ((iy + 1) % P) * P;
+        for (let x = 0; x < size; x++) {
+          const fx = x * f, ix = Math.floor(fx), tx = fx - ix, sx = tx * tx * (3 - 2 * tx);
+          const x0 = ix % P, x1 = (ix + 1) % P;
+          const a = tab[y0 + x0], b = tab[y0 + x1], c2 = tab[y1 + x0], d2 = tab[y1 + x1];
+          const ab = a + (b - a) * sx, cd = c2 + (d2 - c2) * sx;
+          px[y * size + x] += w * (ab + (cd - ab) * sy);
+        }
+      }
+    });
+    let mn = 1e9, mx = -1e9;
+    for (let i = 0; i < px.length; i++) { const v = px[i]; if (v < mn) mn = v; if (v > mx) mx = v; }
+    const inv = 1 / Math.max(1e-6, mx - mn);
+    for (let i = 0; i < px.length; i++) data[i * 4 + ch] = Math.round(Math.min(1, Math.max(0, (px[i] - mn) * inv)) * 255);
+  }
+  const t = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter;
+  t.generateMipmaps = true; t.anisotropy = 4; t.needsUpdate = true;
+  return t;
+}
+
 /* ------------------------------ 天空系统 ------------------------------ */
 export class SkySystem {
   constructor(scene, camera, quality) {
@@ -137,7 +180,7 @@ export class SkySystem {
     this.q = quality;
     const now = skyAt(0.4);
 
-    /* —— 穹顶 —— */
+    /* —— 穹顶（云：三层球壳 + fbm 贴图采样，见 cloudNoiseTex 注释） —— */
     this.domeMat = new THREE.ShaderMaterial({
       depthTest: false, depthWrite: false, fog: false, side: THREE.BackSide,
       uniforms: {
@@ -145,7 +188,8 @@ export class SkySystem {
         uSunDir: { value: new THREE.Vector3(0, 0.2, 1) }, uSunCol: { value: new THREE.Vector3(1, 0.7, 0.4) },
         uGlow: { value: 0.4 }, uBand: { value: 0.3 }, uFog: { value: new THREE.Vector3(0.8, 0.78, 0.7) },
         uTime: { value: 0 }, uCloudCover: { value: 0.42 }, uCloudAlpha: { value: 0.82 },
-        uCloudLit: { value: new THREE.Vector3(0.95, 0.93, 0.9) }, uCloudDark: { value: new THREE.Vector3(0.45, 0.5, 0.62) }
+        uCloudLit: { value: new THREE.Vector3(0.95, 0.93, 0.9) }, uCloudDark: { value: new THREE.Vector3(0.45, 0.5, 0.62) },
+        tNoise: { value: cloudNoiseTex(256) }
       },
       vertexShader: `
         varying vec3 vDir;
@@ -158,19 +202,36 @@ export class SkySystem {
       fragmentShader: `
         uniform vec3 uTop, uMid, uHor, uSunDir, uSunCol, uFog, uCloudLit, uCloudDark;
         uniform float uGlow, uBand, uTime, uCloudCover, uCloudAlpha;
+        uniform sampler2D tNoise;
         varying vec3 vDir;
-        float hash21(vec2 p){ p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 34.56); return fract(p.x * p.y); }
-        float vnoise(vec2 p){
-          vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-          float a = hash21(i), b = hash21(i + vec2(1.0, 0.0)), c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));
-          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        /* mediump 安全的哈希（小系数 + mod，不依赖大数 fract 精度） */
+        float hsh(vec2 p){
+          vec3 p3 = fract(vec3(mod(p, 256.0).xyx) * 0.1031);
+          p3 += dot(p3, p3.yzx + 33.33);
+          return fract((p3.x + p3.y) * p3.z);
         }
-        float fbm3(vec2 p){
-          float v = 0.0, a = 0.5;
-          for (int i = 0; i < 3; i++) { v += a * vnoise(p); p = p * 2.07 + vec2(13.7, 7.1); a *= 0.5; }
-          return v / 0.875;
+        /* 球壳映射：视线 d.y 与「相机下方 R 处为球心、离地 h」的球壳求交，再除以云格尺寸。
+           化简为无量纲 k=R/cell、c=h/R：t = k*(sqrt(y²+2c+c²) - y)，数值全程 <10（mediump 安全，R² 不溢出）。
+           贴地平线时交点自然收拢 → 云有天空穹面的透视弧度，而不是糊在一块平板上。 */
+        float shellT(float y, float k, float c){ return k * (sqrt(y * y + 2.0 * c + c * c) - y); }
+        float cloudDens(vec2 uv){
+          // 细节层比大形层多一个反向慢漂：云团一边平移一边缓慢变形（不是一张贴图硬平移）
+          return texture2D(tNoise, uv).r * 0.70
+               + texture2D(tNoise, uv * 2.6 + vec2(0.31, 0.17) + vec2(uTime * 0.0035, -uTime * 0.0022)).g * 0.30;
         }
-        float fbm2(vec2 p){ return 0.667 * vnoise(p) + 0.333 * vnoise(p * 2.11 + vec2(5.2, 1.7)); }
+        /* 一层云壳：自遮挡 = 朝太阳方向偏移采样（朝光侧亮、背光侧沉）；返回 rgb + 覆盖率 */
+        vec4 cloudShell(vec3 d, float k, float c, float drift, float cover, float rimK, float sl, vec2 sunXZ){
+          // 云随风飘：整层按 drift 系数平移（低层快、高层慢 → 两层之间还有相对视差）
+          vec2 uv = d.xz * shellT(d.y, k, c) + vec2(uTime * 0.022, uTime * 0.008) * drift;
+          float n = cloudDens(uv);
+          float nS = cloudDens(uv + sunXZ * sl);
+          float th = 0.53 - cover * 0.22;
+          float cov = smoothstep(th, th + 0.15, n);
+          float lit = clamp(0.46 + (n - nS) * 3.8 + (1.0 - n) * 0.34, 0.0, 1.0);
+          vec3 c3 = mix(uCloudDark, uCloudLit, smoothstep(0.05, 0.95, lit));
+          c3 += uSunCol * rimK * (1.0 - cov * 0.30);
+          return vec4(c3, cov);
+        }
         void main(){
           vec3 d = normalize(vDir);
           float h = d.y;
@@ -185,38 +246,35 @@ export class SkySystem {
           // 低太阳时太阳一侧的横向晚霞
           col += uSunCol * uBand * pow(sd, 1.5) * smoothstep(-0.02, 0.10, h) * (1.0 - smoothstep(0.10, 0.42, h)) * 0.15;
 
-          /* —— 程序化云层：球面投影 + 朝太阳自遮挡，受光边暖亮、背光底沉 —— */
-          if (h > 0.012 && uCloudAlpha > 0.002) {
-            float y = max(h, 0.015);
-            vec2 p = d.xz / (y + 0.14) * 2.4;
-            vec2 wind = vec2(uTime * 0.006, uTime * 0.002);
-            float big = fbm3(p * 0.62 + wind * 0.55);
-            float det = fbm2(p * 2.1 - wind * 0.4 + 9.1);
-            float dens = big * 0.70 + det * 0.30;
-            float th = 0.52 - uCloudCover * 0.24;
-            float cov = smoothstep(th, th + 0.16, dens);
-            vec2 sunOff = uSunDir.xz / max(length(uSunDir.xz), 0.001) * (0.38 + 0.34 * pow(sd, 4.0));
-            float densSun = fbm3((p + sunOff) * 0.62 + wind * 0.55) * 0.70 + det * 0.30;
-            float lit = clamp(0.52 + (dens - densSun) * 3.2 + (1.0 - dens) * 0.28, 0.0, 1.0);
-            float rim = pow(sd, 5.0);
-            vec3 c = mix(uCloudDark, uCloudLit, smoothstep(0.08, 0.92, lit));
-            c += uSunCol * rim * (1.0 - cov * 0.35) * 0.46;
-            float fadeH = smoothstep(0.015, 0.13, h);
-            float a = cov * fadeH * uCloudAlpha;
-            // 薄纱卷云（横向拉伸的细丝）
-            float cir = smoothstep(0.54, 0.88, fbm2(vec2(p.x * 0.22 + wind.x * 0.6, p.y * 1.15 - wind.y * 0.4) + 17.0));
-            col = mix(col, mix(uCloudLit, uHor, 0.30), cir * 0.20 * fadeH * uCloudAlpha);
-            col = mix(col, c, a);
+          /* 云：三张球壳叠出前后层次 —— 卷云细丝（最高最薄）→ 高层薄云（软、受光）→ 低层浓积云（厚、背光底沉）。
+             两层主云壳用不同曲率/格距/漂移速度与光照强度，扭头时层间有视差，不再是一张平幕。 */
+          if (h > 0.004 && uCloudAlpha > 0.002) {
+            vec2 sunXZ = uSunDir.xz / max(length(uSunDir.xz), 0.001);
+            float fadeH = smoothstep(0.008, 0.12, h);
+            // 1) 卷云细丝（横向拉伸的丝缕）
+            {
+              vec2 uv = d.xz * shellT(h, 1.957, 0.40);
+              vec2 uvc = vec2(uv.x * 0.32 + uTime * 0.032, uv.y * 0.90 + uTime * 0.010);
+              float cz = texture2D(tNoise, uvc).b * 0.62 + texture2D(tNoise, uvc * 2.4 + vec2(0.23, 0.71)).g * 0.38;
+              float cir = smoothstep(0.54, 0.90, cz);
+              col = mix(col, mix(uCloudLit, uHor, 0.32), cir * 0.26 * fadeH * uCloudAlpha);
+            }
+            // 2) 高层薄云：R=9000 / h=2900 / cell=3000 → k=3.00, c=0.322
+            vec4 hi = cloudShell(d, 3.00, 0.322, 0.55, uCloudCover * 0.84, 0.52, 0.20, sunXZ);
+            col = mix(col, hi.rgb, hi.a * fadeH * uCloudAlpha * 0.78);
+            // 3) 低层浓积云：R=9000 / h=1450 / cell=1900 → k=4.737, c=0.161
+            vec4 lo = cloudShell(d, 4.737, 0.161, 1.00, uCloudCover, 0.32, 0.22, sunXZ);
+            col = mix(col, lo.rgb, lo.a * fadeH * uCloudAlpha * 0.96);
           }
           // 地平线以下平滑过渡到雾色：地形走廊尽头与天空之间不会出现色差缝
           col = mix(col, uFog, smoothstep(0.05, -0.04, h));
-          // 轻微抖动抑制渐变色带
-          col += (hash21(gl_FragCoord.xy) - 0.5) * 0.012;
-          // 输出线性光（v2.3.0 起场景渲染到线性 HDR 缓冲，由 post 统一 tone map + sRGB）
+          // 轻微抖动抑制渐变色带（mediump 安全的 hsh）
+          col += (hsh(gl_FragCoord.xy) - 0.5) * 0.014;
+          // 输出线性光（场景渲染到线性 HDR 缓冲，由 post 统一 tone map + sRGB）
           gl_FragColor = vec4(pow(max(col, 0.0), vec3(2.2)), 1.0);
         }`
     });
-    this.dome = new THREE.Mesh(new THREE.SphereGeometry(5200, 32, 16), this.domeMat);
+    this.dome = new THREE.Mesh(new THREE.SphereGeometry(5200, 48, 24), this.domeMat);
     this.dome.renderOrder = -1000; this.dome.frustumCulled = false;
     scene.add(this.dome);
 
@@ -371,7 +429,8 @@ export class SkySystem {
     u.uFog.value.set(clamp(fogC[0], 0, 255) / 255, clamp(fogC[1], 0, 255) / 255, clamp(fogC[2], 0, 255) / 255);
     // 程序化云：云量与云色跟随时段/太阳色/夜色
     u.uTime.value = time;
-    u.uCloudCover.value = 0.42 + 0.075 * Math.sin(clock * TAU + 0.5);
+    // 云量（用户：云层不用很密集）—— 0.27 左右：蓝天占大部、云成团散落
+    u.uCloudCover.value = 0.27 + 0.06 * Math.sin(clock * TAU + 0.5);
     const cloudLit = mix(mix(sky.mid, [255, 250, 242], 0.66), sunCol, 0.16 + 0.34 * warm);
     const cloudDark = mix(mix(sky.top, sky.mid, 0.40), sunCol, 0.22 * warm);
     const cl = mix(cloudLit, cloudDark, sky.night * 0.78);

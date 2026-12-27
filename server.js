@@ -5,6 +5,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -35,15 +36,35 @@ const server = http.createServer((req, res) => {
   if (p === "/") p = "/index.html";
   const file = path.normalize(path.join(ROOT, p));
   if (!file.startsWith(ROOT)) { res.writeHead(403); res.end(); return; }
-  fs.readFile(file, (err, data) => {
-    if (err) { res.writeHead(404, { "Content-Type": "text/plain" }); res.end("not found"); return; }
-    res.writeHead(200, {
-      "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream",
-      "Cache-Control": "no-cache"
+  fs.stat(file, (serr, st) => {
+    if (serr || !st.isFile()) { res.writeHead(404, { "Content-Type": "text/plain" }); res.end("not found"); return; }
+    const ext = path.extname(file).toLowerCase();
+    const type = MIME[ext] || "application/octet-stream";
+    // ETag 由大小 + mtime 生成：命中 If-None-Match 直接 304，重访几乎不传数据
+    const etag = 'W/"' + st.size.toString(16) + "-" + Math.floor(st.mtimeMs).toString(16) + '"';
+    // 缓存策略：vendor（Three.js 固定版本）长缓存；src/html 每次协商缓存（304 极快）；图片一天
+    const cc = p.startsWith("/vendor/") ? "public, max-age=604800" : (ext === ".png" || ext === ".jpg" ? "public, max-age=86400" : "no-cache");
+    const head = { "Content-Type": type, "Cache-Control": cc, "ETag": etag };
+    const gzOk = /\.(js|mjs|html|css|json|svg|txt|md)$/.test(ext) && /\bgzip\b/.test(req.headers["accept-encoding"] || "");
+    if (gzOk) head["Vary"] = "Accept-Encoding";
+    if (req.headers["if-none-match"] === etag) { res.writeHead(304, head); res.end(); return; }
+    fs.readFile(file, (err, data) => {
+      if (err) { res.writeHead(404, { "Content-Type": "text/plain" }); res.end("not found"); return; }
+      if (!gzOk) { res.writeHead(200, Object.assign(head, { "Content-Length": data.length })); res.end(data); return; }
+      // 文本资源 gzip 压缩并按 mtime 缓存：Three.js 691KB → ~171KB（手机流量/加载时间大头）
+      const hit = gzCache.get(file);
+      if (hit && hit.mt === st.mtimeMs) { res.writeHead(200, Object.assign(head, { "Content-Encoding": "gzip", "Content-Length": hit.buf.length })); res.end(hit.buf); return; }
+      zlib.gzip(data, { level: 6 }, (zerr, buf) => {
+        if (zerr) { res.writeHead(200, Object.assign(head, { "Content-Length": data.length })); res.end(data); return; }
+        if (gzCache.size > 64) gzCache.clear();
+        gzCache.set(file, { mt: st.mtimeMs, buf });
+        res.writeHead(200, Object.assign(head, { "Content-Encoding": "gzip", "Content-Length": buf.length }));
+        res.end(buf);
+      });
     });
-    res.end(data);
   });
 });
+const gzCache = new Map();   // file -> { mt, buf }  gzip 结果缓存
 
 /* ---------------- 最小 WebSocket（RFC6455） ---------------- */
 const ROOM_MAX = 60;      // 单房间上限：默认所有人在 lobby；?room= 可指定自定义房间

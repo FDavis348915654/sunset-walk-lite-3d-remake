@@ -23,7 +23,8 @@ function makeFrag(bloomN, rayN) {
   varying vec2 vUv;
 
   float luma(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
-  float hash21(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  /* mediump 安全的逐像素哈希（小系数 + mod 256；旧的 sin/fract 大数写法在低精度手机上会退化成色块/常数） */
+  float hash21(vec2 p){ vec3 p3 = fract(vec3(mod(p, 256.0).xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
   vec3 aces(vec3 x){
     x *= 0.72;
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
@@ -142,11 +143,14 @@ export class PostFX {
     u.uSunCol.value.copy(p.sunCol);
     u.uExposure.value = p.exposure;
     u.uNight.value = p.night;
+    const _t0 = performance.now();
     r.setRenderTarget(this.target);
     r.render(scene, camera);
+    const _t1 = performance.now();
     // 记录主场景一帧的渲染统计（切到全屏合成后会覆盖 renderer.info）
-    this.stats = { calls: r.info.render.calls, tris: r.info.render.triangles, points: r.info.render.points };
+    this.stats = { calls: r.info.render.calls, tris: r.info.render.triangles, points: r.info.render.points, msScene: +(_t1 - _t0).toFixed(1), msPost: 0 };
     r.setRenderTarget(null);
     r.render(this.scene, this.cam);
+    this.stats.msPost = +(performance.now() - _t1).toFixed(1);
   }
 }

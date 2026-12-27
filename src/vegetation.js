@@ -43,17 +43,19 @@ class GeoBuilder {
 const WIND = { value: 0 };
 function cloudUniforms(sh) { sh.uniforms.uCloudT = ATM.uCloudT; sh.uniforms.uCloudSh = ATM.uCloudSh; }
 function windify(mat, amp) {
+  // ★ 摆幅 uWindAmp 走 uniform（不再拼进 shader 源码）：草/芦苇/蕨参数完全相同 → 共用 1 个着色器程序，
+  //   少编译几个程序 = 启动首帧明显更快（v2.4.2 加载提速）
   mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uWindT = WIND; cloudUniforms(shader);
-    shader.vertexShader = "uniform float uWindT;\nvarying vec3 vShW;\n" + shader.vertexShader.replace(
+    shader.uniforms.uWindT = WIND; shader.uniforms.uWindAmp = { value: amp }; cloudUniforms(shader);
+    shader.vertexShader = "uniform float uWindT, uWindAmp;\nvarying vec3 vShW;\n" + shader.vertexShader.replace(
       "#include <begin_vertex>",
       `#include <begin_vertex>
       #ifdef USE_INSTANCING
         float wph = instanceMatrix[3].x * 0.071 + instanceMatrix[3].z * 0.093;
         float wk = max(0.0, position.y);
         float wv = sin(uWindT * 1.35 + wph) + 0.45 * sin(uWindT * 2.2 + wph * 1.7);
-        transformed.x += wv * wk * wk * ${amp.toFixed(3)};
-        transformed.z += wv * wk * 0.55 * ${amp.toFixed(3)};
+        transformed.x += wv * wk * wk * uWindAmp;
+        transformed.z += wv * wk * 0.55 * uWindAmp;
       #endif
       ${GLSL_SHADE_VERT}`
     );
@@ -62,9 +64,11 @@ function windify(mat, amp) {
       "#include <color_fragment>\n" + GLSL_CLOUD
     );
   };
-  mat.customProgramCacheKey = () => "wind" + amp;
+  mat.customProgramCacheKey = () => "wind2";
 }
-/** 不加风摆的静态 Lambert 材质（树皮 / 花冠 / 石 / 道具）只注入云影 */
+/** 不加风摆的静态 Lambert 材质（树皮 / 花冠 / 石 / 道具）只注入云影。
+ *  ★ 程序 key 按「会影响 GLSL 的参数组合」归类（贴图/顶点色/平面着色/双面），不按用途命名：
+ *    树皮与桦皮共用 1 个程序、茎与花心共用 1 个（原先 7 个变体 → 5 个，启动编译更快）。 */
 function shadeFx(mat, key) {
   mat.onBeforeCompile = (shader) => {
     cloudUniforms(shader);
@@ -73,7 +77,7 @@ function shadeFx(mat, key) {
     shader.fragmentShader = "uniform float uCloudT, uCloudSh;\nvarying vec3 vShW;\n" + shader.fragmentShader.replace(
       "#include <color_fragment>", "#include <color_fragment>\n" + GLSL_CLOUD);
   };
-  mat.customProgramCacheKey = () => "shade-" + key;
+  mat.customProgramCacheKey = () => "shade2-" + (mat.map ? "m" : "") + (mat.vertexColors ? "v" : "") + (mat.flatShading ? "f" : "") + (mat.side === THREE.DoubleSide ? "d" : "");
 }
 
 /* ------------------------------ 贴图 ------------------------------ */

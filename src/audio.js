@@ -91,7 +91,8 @@ export function createAudio() {
     }
   };
 
-  A.sfxStep = function (onRoad) { noise(0.07, onRoad ? 0.07 : 0.045, onRoad ? 950 : 360); };
+  // 脚步音量调小一档（原 0.07/0.045 比风声/音乐突出太多，约 -9dB），时长与滤波略收柔一点
+  A.sfxStep = function (onRoad) { noise(0.062, onRoad ? 0.024 : 0.016, onRoad ? 820 : 320); };
   A.sfxPick = function () { tone(680, 0.16, "triangle", 0.09); tone(920, 0.2, "triangle", 0.08, 0, 0.09); tone(1360, 0.28, "sine", 0.045, 0, 0.18); };
   A.sfxRest = function () { tone(392, 0.5, "sine", 0.05); tone(587, 0.6, "sine", 0.035, 0, 0.2); };
   A.sfxChirp = function () { tone(1500, 0.09, "sine", 0.03, 2300); tone(1900, 0.08, "sine", 0.024, 1500, 0.12); };

@@ -91,7 +91,7 @@ class Seg {
   }
 }
 let _avMat = null, _avParts = null;
-function avatarMat() { if (!_avMat) _avMat = new THREE.MeshLambertMaterial({ vertexColors: true }); return _avMat; }
+export function avatarMat() { if (!_avMat) _avMat = new THREE.MeshLambertMaterial({ vertexColors: true }); return _avMat; }
 const V2 = (r, y) => new THREE.Vector2(Math.max(0.001, r), y);
 function buildAvatarParts() {
   const P = {};
