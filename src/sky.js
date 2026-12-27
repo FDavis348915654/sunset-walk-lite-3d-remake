@@ -129,42 +129,103 @@ function buildRidge(radius, baseAngle, ampAngle, cycles, seed, segments) {
   return geo;
 }
 
-/** 可无缝平铺的值噪声 fbm 贴图（RGBA 四通道各一组不同基频/种子的 fbm，值域归一到 0..1）。
- *  ★ 云必须在片元里采样贴图，不能现算 hash21：手机 fragment 若跑在 mediump，`p*127.1` 会把小数位全抹掉，
- *    噪声格退化成一块块方形色斑（v2.4.1 修）。贴图采样精度稳定，还省 ALU（每像素 ~12 次采样 vs 约 60 次 hash）。 */
-function cloudNoiseTex(size = 256) {
-  const data = new Uint8Array(size * size * 4);
-  const chans = [
-    // R：云的大形（v2.7.0：基频 4 → 2，权重更集中在最低频 → 天上是「一大片一大片」的云团/云席，而不是一堆小碎云）
-    { seed: 11, oct: [[2, 0.56], [4, 0.26], [8, 0.12], [16, 0.06]] },
-    { seed: 23, oct: [[8, 0.50], [16, 0.28], [32, 0.15], [64, 0.07]] },   // G：边缘细节（云席边缘的鼓包/毛边）
-    { seed: 37, oct: [[6, 0.45], [12, 0.28], [24, 0.17], [48, 0.10]] }    // B：卷云细丝
-  ];   // 只用 RGB 三通道（A 空着，少算 1/4 的烘焙时间）
-  const px = new Float32Array(size * size);
-  for (let ch = 0; ch < 3; ch++) {
-    const { seed, oct } = chans[ch];
-    px.fill(0);
-    oct.forEach(([P, w], oi) => {
-      const r = mulberry(seed * 131 + oi * 977 + P * 7);
-      const tab = new Float32Array(P * P);
-      for (let i = 0; i < P * P; i++) tab[i] = r();
-      const f = P / size;
-      for (let y = 0; y < size; y++) {
-        const fy = y * f, iy = Math.floor(fy), ty = fy - iy, sy = ty * ty * (3 - 2 * ty);
-        const y0 = (iy % P) * P, y1 = ((iy + 1) % P) * P;
-        for (let x = 0; x < size; x++) {
-          const fx = x * f, ix = Math.floor(fx), tx = fx - ix, sx = tx * tx * (3 - 2 * tx);
-          const x0 = ix % P, x1 = (ix + 1) % P;
-          const a = tab[y0 + x0], b = tab[y0 + x1], c2 = tab[y1 + x0], d2 = tab[y1 + x1];
-          const ab = a + (b - a) * sx, cd = c2 + (d2 - c2) * sx;
-          px[y * size + x] += w * (ab + (cd - ab) * sy);
-        }
+/** 云烘焙小工具（v2.8.0）：矩形周期值噪声（Px×Py 周期表 → 四边无缝）、fbm、Worley(反相 F1 细胞噪声) */
+function cloudTools() {
+  const mkN = (Px, Py, seed) => { const r = mulberry(seed), t = new Float32Array(Px * Py); for (let i = 0; i < Px * Py; i++) t[i] = r(); return { Px, Py, t }; };
+  const samp = (n, u, v) => {
+    const x = u * n.Px, y = v * n.Py, ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+    const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+    const Px = n.Px, Py = n.Py, t = n.t;
+    const x0 = ((ix % Px) + Px) % Px, x1 = (x0 + 1) % Px, y0 = ((iy % Py) + Py) % Py, y1 = (y0 + 1) % Py;
+    const a = t[y0 * Px + x0], b = t[y0 * Px + x1], c = t[y1 * Px + x0], d = t[y1 * Px + x1];
+    return (a + (b - a) * sx) * (1 - sy) + (c + (d - c) * sx) * sy;
+  };
+  const fbm = (octs, seed) => {
+    const ns = octs.map(([Px, Py, w], i) => ({ ...mkN(Px, Py, seed + i * 131), w }));
+    return (u, v) => { let a = 0, w = 0; for (const o of ns) { a += o.w * samp(o, u, v); w += o.w; } return a / w; };
+  };
+  /** 反相 Worley（F1 距离取反：胞元中心最亮 → 一团团「鼓包」）；P = 每张贴图的细胞数 */
+  const worley = (P, seed) => {
+    const r = mulberry(seed), pts = new Float32Array(P * P * 2);
+    for (let i = 0; i < P * P; i++) { pts[i * 2] = r(); pts[i * 2 + 1] = r(); }
+    return (u, v) => {
+      const x = u * P, y = v * P, ix = Math.floor(x), iy = Math.floor(y);
+      let best = 9;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const cx = ix + dx, cy = iy + dy, wx = ((cx % P) + P) % P, wy = ((cy % P) + P) % P;
+        const px = cx + pts[(wy * P + wx) * 2], py = cy + pts[(wy * P + wx) * 2 + 1];
+        const ddx = px - x, ddy = py - y, d = ddx * ddx + ddy * ddy;
+        if (d < best) best = d;
       }
-    });
-    let mn = 1e9, mx = -1e9;
-    for (let i = 0; i < px.length; i++) { const v = px[i]; if (v < mn) mn = v; if (v > mx) mx = v; }
+      return 1 - Math.min(1, Math.sqrt(best) * 1.28);
+    };
+  };
+  return { mkN, samp, fbm, worley };
+}
+
+/* ------------------------------ 云贴图（v2.8.0 重做：天气图 + Perlin-Worley 细节图） ------------------------------
+   参考业界做法（Schneider & Vos, SIGGRAPH 2015《The Real-Time Volumetric Cloudscapes of Horizon: Zero Dawn》/
+   GPU Pro 7；Bauer et al. SIGGRAPH 2019 RDR2；Hillaire Frostbite 2016；iq《2D dynamic clouds》《domain warping》）：
+   把「云长在哪里」和「云长什么样」分开，彻底去掉「一张噪声反复平铺、一眼看出规律」的观感：
+   · cloudWeatherTex（256²）：天气图。云的大系统分布由图决定——整片可见天穹只铺一张（1 张 = 6 个壳坐标单位），
+     天空范围内不重复采样 → 云系布局是独一无二的；R = 低层积云覆盖场，G = 高层云席覆盖场，B = 云型（侵蚀强弱），
+     A = 域扭曲场。全部是「域扭曲 + 周期值噪声 fbm」烘焙（周期表保证绕 360° 无缝；不做直方图均衡，保留团块结构）。
+   · cloudDetailTex（256²）：细节图，四通道打包省纹理单元：
+     R = Perlin 型平滑 fbm（大形），G = Worley billow fbm（反相 F1 细胞 → 蓬松花椰菜团），
+     B = 高频 Worley（只啃边缘），A = 横向拉长的卷云丝。
+   片元里按 Nubis 套路组合：Perlin-Worley 形状 → 覆盖率阈值「平移」（remap，不是相乘）→ 细 Worley 侵蚀边缘
+   → 朝太阳方向偏移采样做 Beer-Powder 自遮挡 + 方向导数浮雕明暗 → 高层薄云 / 低层积云两层壳各自平流。 */
+function cloudWeatherTex(size = 256) {
+  const data = new Uint8Array(size * size * 4);
+  const { fbm } = cloudTools();
+  // 低频域扭曲场（两个不同 seed → 二维扭曲向量）
+  const w1 = fbm([[2, 2, 0.6], [4, 4, 0.4]], 101), w2 = fbm([[2, 2, 0.6], [4, 4, 0.4]], 211);
+  const w3 = fbm([[2, 2, 0.6], [5, 5, 0.4]], 307), w4 = fbm([[2, 2, 0.6], [5, 5, 0.4]], 401);
+  const covLoRaw = fbm([[2, 2, 0.52], [4, 4, 0.27], [8, 8, 0.14], [16, 16, 0.07]], 11);   // 低层积云：大块云席
+  const covHiRaw = fbm([[3, 3, 0.50], [6, 6, 0.30], [12, 12, 0.20]], 23);                  // 高层云席：更宽更连贯
+  const typRaw = fbm([[2, 2, 0.55], [5, 5, 0.45]], 37);                                   // 云型
+  const warpRaw = fbm([[3, 3, 0.6], [7, 7, 0.4]], 53);                                    // 供片元扭曲细节坐标
+  const ch = [new Float32Array(size * size), new Float32Array(size * size), new Float32Array(size * size), new Float32Array(size * size)];
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const u = x / size, v = y / size, i = y * size + x;
+    const u1 = u + (w1(u, v) - 0.5) * 0.26, v1 = v + (w2(u, v) - 0.5) * 0.26;
+    const u2 = u + (w3(u, v) - 0.5) * 0.30, v2 = v + (w4(u, v) - 0.5) * 0.30;
+    ch[0][i] = covLoRaw(u1, v1);
+    ch[1][i] = covHiRaw(u2, v2);
+    ch[2][i] = typRaw(u1 * 0.8 + 0.1, v1 * 0.8 + 0.1);
+    ch[3][i] = warpRaw(u + (w2(u, v) - 0.5) * 0.20, v + (w1(u, v) - 0.5) * 0.20);
+  }
+  for (let c = 0; c < 4; c++) {
+    let mn = 1e9, mx = -1e9; const a = ch[c];
+    for (let i = 0; i < a.length; i++) { if (a[i] < mn) mn = a[i]; if (a[i] > mx) mx = a[i]; }
     const inv = 1 / Math.max(1e-6, mx - mn);
-    for (let i = 0; i < px.length; i++) data[i * 4 + ch] = Math.round(Math.min(1, Math.max(0, (px[i] - mn) * inv)) * 255);
+    for (let i = 0; i < a.length; i++) data[i * 4 + c] = Math.round(Math.min(1, Math.max(0, (a[i] - mn) * inv)) * 255);
+  }
+  const t = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter;
+  t.generateMipmaps = true; t.anisotropy = 4; t.needsUpdate = true;
+  return t;
+}
+function cloudDetailTex(size = 256) {
+  const data = new Uint8Array(size * size * 4);
+  const { fbm, worley } = cloudTools();
+  const perlin = fbm([[4, 4, 0.50], [8, 8, 0.27], [16, 16, 0.15], [30, 30, 0.08]], 301);
+  const wA = worley(4, 411), wB = worley(9, 433), wC = worley(16, 457), wD = worley(34, 479);
+  const wisp = fbm([[3, 10, 0.55], [6, 20, 0.30], [12, 40, 0.15]], 521);   // 横向拉长的卷云丝（v 方向密）
+  const ch = [new Float32Array(size * size), new Float32Array(size * size), new Float32Array(size * size), new Float32Array(size * size)];
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const u = x / size, v = y / size, i = y * size + x;
+    ch[0][i] = perlin(u, v);
+    ch[1][i] = wA(u, v) * 0.60 + wB(u, v) * 0.40;     // billow：4 格大团 + 9 格中团
+    ch[2][i] = wC(u, v) * 0.58 + wD(u, v) * 42 / 100; // 细侵蚀：16 + 34 格
+    ch[3][i] = wisp(u, v);
+  }
+  for (let c = 0; c < 4; c++) {
+    let mn = 1e9, mx = -1e9; const a = ch[c];
+    for (let i = 0; i < a.length; i++) { if (a[i] < mn) mn = a[i]; if (a[i] > mx) mx = a[i]; }
+    const inv = 1 / Math.max(1e-6, mx - mn);
+    for (let i = 0; i < a.length; i++) data[i * 4 + c] = Math.round(Math.min(1, Math.max(0, (a[i] - mn) * inv)) * 255);
   }
   const t = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
@@ -184,7 +245,7 @@ export class SkySystem {
     this.fogFar = quality.fogFar || 1900;
     const now = skyAt(0.4);
 
-    /* —— 穹顶（云：三层球壳 + fbm 贴图采样，见 cloudNoiseTex 注释） —— */
+    /* —— 穹顶（云：天气图 cloudWeatherTex + Perlin-Worley 细节图 cloudDetailTex，见上方注释） —— */
     this.domeMat = new THREE.ShaderMaterial({
       depthTest: false, depthWrite: false, fog: false, side: THREE.BackSide,
       uniforms: {
@@ -193,7 +254,7 @@ export class SkySystem {
         uGlow: { value: 0.4 }, uBand: { value: 0.3 }, uFog: { value: new THREE.Vector3(0.8, 0.78, 0.7) },
         uTime: { value: 0 }, uCloudCover: { value: 0.20 }, uCloudAlpha: { value: 0.82 },
         uCloudLit: { value: new THREE.Vector3(0.95, 0.93, 0.9) }, uCloudDark: { value: new THREE.Vector3(0.45, 0.5, 0.62) },
-        tNoise: { value: cloudNoiseTex(256) }
+        tWeather: { value: cloudWeatherTex(256) }, tDetail: { value: cloudDetailTex(256) }
       },
       vertexShader: `
         varying vec3 vDir;
@@ -206,7 +267,7 @@ export class SkySystem {
       fragmentShader: `
         uniform vec3 uTop, uMid, uHor, uSunDir, uSunCol, uFog, uCloudLit, uCloudDark;
         uniform float uGlow, uBand, uTime, uCloudCover, uCloudAlpha;
-        uniform sampler2D tNoise;
+        uniform sampler2D tWeather, tDetail;
         varying vec3 vDir;
         /* mediump 安全的哈希（小系数 + mod，不依赖大数 fract 精度） */
         float hsh(vec2 p){
@@ -218,29 +279,9 @@ export class SkySystem {
            化简为无量纲 k=R/cell、c=h/R：t = k*(sqrt(y²+2c+c²) - y)，数值全程 <10（mediump 安全，R² 不溢出）。
            贴地平线时交点自然收拢 → 云有天空穹面的透视弧度，而不是糊在一块平板上。 */
         float shellT(float y, float k, float c){ return k * (sqrt(y * y + 2.0 * c + c * c) - y); }
-        float cloudDens(vec2 uv){
-          // 大形（R，基频 2，一大片一大片）为主 + 细节（G）只在边缘啃出鼓包与毛边。
-          // 细节层多一个反向慢漂：云席一边平移一边缓慢变形（不是一张贴图硬平移）。
-          // ★ v2.7.0：R 权重 0.70→0.78、细节采样 2.6→2.2 倍频，减少「碎棉絮」感 → 大块云席 + 清晰边界
-          return texture2D(tNoise, uv).r * 0.78
-               + texture2D(tNoise, uv * 2.2 + vec2(0.31, 0.17) + vec2(uTime * 0.0035, -uTime * 0.0022)).g * 0.22;
-        }
-        /* 一层云壳：自遮挡 = 朝太阳方向偏移采样（朝光侧亮、背光侧沉）；返回 rgb + 覆盖率 */
-        vec4 cloudShell(vec3 d, float k, float c, float drift, float cover, float rimK, float sl, vec2 sunXZ){
-          // 云随风飘：整层按 drift 系数平移（低层快、高层慢 → 两层之间还有相对视差）
-          vec2 uv = d.xz * shellT(d.y, k, c) + vec2(uTime * 0.022, uTime * 0.008) * drift;
-          float n = cloudDens(uv);
-          float nS = cloudDens(uv + sunXZ * sl);
-          /* 覆盖率阈值：th = 0.80 - 1.02*cover（沿用 v2.5.6 标定；v2.7.0 换了大形噪声后分布中位 ~0.52、q90 ~0.71）：
-             cover=0.05 时约 5%（几片孤云）、0.12 约 12%、0.20 约 28%、0.26 约 42%（大片云席之间露出大片蓝天）。
-             边缘过渡从 0.15 收到 0.11：大块云席的边界干脆清楚、不像雾一样散开。 */
-          float th = 0.80 - 1.02 * cover;
-          float cov = smoothstep(th, th + 0.11, n);
-          float lit = clamp(0.46 + (n - nS) * 3.8 + (1.0 - n) * 0.34, 0.0, 1.0);
-          vec3 c3 = mix(uCloudDark, uCloudLit, smoothstep(0.05, 0.95, lit));
-          c3 += uSunCol * rimK * (1.0 - cov * 0.30);
-          return vec4(c3, cov);
-        }
+        /* 覆盖率阈值「平移」重映射（Nubis）：v 低于 lo 为 0，到 hi 为 1；不是把噪声直接相乘（那会把团块压成均匀棉絮） */
+        float rmp(float v, float lo, float hi){ return clamp((v - lo) / max(hi - lo, 1e-4), 0.0, 1.0); }
+        float rmp3(float v, float lo, float hi, float nlo, float nhi){ return mix(nlo, nhi, rmp(v, lo, hi)); }
         void main(){
           vec3 d = normalize(vDir);
           float h = d.y;
@@ -255,26 +296,77 @@ export class SkySystem {
           // 低太阳时太阳一侧的横向晚霞
           col += uSunCol * uBand * pow(sd, 1.5) * smoothstep(-0.02, 0.10, h) * (1.0 - smoothstep(0.10, 0.42, h)) * 0.15;
 
-          /* 云：三张球壳叠出前后层次 —— 卷云细丝（最高最薄）→ 高层薄云（软、受光）→ 低层浓积云（厚、背光底沉）。
-             两层主云壳用不同曲率/格距/漂移速度与光照强度，扭头时层间有视差，不再是一张平幕。 */
+          /* 云（v2.8.0 重做）：天气图决定「哪里有云」（整片天穹只铺一张、不重复）、Perlin-Worley 细节决定「云长什么样」，
+             两层壳（高层薄云 → 低层积云）各自平流、各自速度，互不成复制关系；扭曲场打散噪声的网格感。 */
           if (h > 0.004 && uCloudAlpha > 0.002) {
             vec2 sunXZ = uSunDir.xz / max(length(uSunDir.xz), 0.001);
             float fadeH = smoothstep(0.008, 0.12, h);
-            // 1) 卷云细丝（横向拉伸的丝缕）：随云量缩放——晴朗时只剩一丝极淡的丝缕，多云时才成片
+            // 云细节与天气图共用的平面坐标：球极投影 cup = d.xz/(0.45+0.75h)（保角 → 云团不变形；地平线附近强烈透视压缩）。
+            // ★ 早先用球壳映射 d.xz*shellT：天顶附近 uv→0 时噪声被径向放大成「绕天顶的漩涡弧线」；
+            //   改全景（方位角×仰角）采样天气图又在天顶产生一圈圈同心条带（等仰角线绕成环）。
+            //   球极投影把天顶映到中心一点、整个可见天穹映成半径 ~2.2 的圆盘 → 仰视时云也是圆润的一朵朵。
+            vec2 cup = d.xz / (0.45 + 0.75 * h);
+            // —— 天气图：整张铺满半径 ~2.2 的圆盘（uv 0.22/cup 单位，约占贴图 1 个周期），随高空气流平移（Repeat 无缝）——
+            vec2 wuv = 0.5 + cup * 0.22 + vec2(uTime * 0.0042, uTime * 0.0016);
+            vec4 wth = texture2D(tWeather, wuv);
+            vec2 wWarp = wth.ab - 0.5;      // 域扭曲向量（iq domain warping / RDR2 displacement）：打散细节噪声的规则倾斜
+
+            // 1) 卷云细丝（最高最薄；A 通道横向拉长的丝缕；只在高层天气场有云的地方出现，强度克制）
             {
               float cw = clamp(uCloudCover / 0.20, 0.0, 1.0);
-              vec2 uv = d.xz * shellT(h, 1.957, 0.40);
-              vec2 uvc = vec2(uv.x * 0.32 + uTime * 0.032, uv.y * 0.90 + uTime * 0.010);
-              float cz = texture2D(tNoise, uvc).b * 0.62 + texture2D(tNoise, uvc * 2.4 + vec2(0.23, 0.71)).g * 0.38;
-              float cir = smoothstep(0.54, 0.90, cz);
-              col = mix(col, mix(uCloudLit, uHor, 0.32), cir * 0.26 * (0.18 + 0.82 * cw) * fadeH * uCloudAlpha);
+              vec2 uvc = vec2(cup.x * 0.34 + uTime * 0.026, cup.y * 0.92 + uTime * 0.008) * 0.95 + wWarp * 0.55;
+              float cz = texture2D(tDetail, uvc).a * 0.72 + texture2D(tDetail, uvc * 2.3 + vec2(0.23, 0.71)).g * 0.28;
+              float cir = smoothstep(0.58, 0.92, cz) * (0.25 + 0.75 * smoothstep(0.35, 0.75, wth.g));
+              col = mix(col, mix(uCloudLit, uHor, 0.32), cir * 0.15 * (0.14 + 0.86 * cw) * fadeH * uCloudAlpha);
             }
-            // 2) 高层薄云：R=9000 / h=2900 / cell=3000 → k=3.00, c=0.322
-            vec4 hi = cloudShell(d, 3.00, 0.322, 0.55, uCloudCover * 0.84, 0.52, 0.20, sunXZ);
-            col = mix(col, hi.rgb, hi.a * fadeH * uCloudAlpha * 0.78);
-            // 3) 低层浓积云：R=9000 / h=1450 / cell=1900 → k=4.737, c=0.161
-            vec4 lo = cloudShell(d, 4.737, 0.161, 1.00, uCloudCover, 0.32, 0.22, sunXZ);
-            col = mix(col, lo.rgb, lo.a * fadeH * uCloudAlpha * 0.96);
+            // 2) 高层云席（薄、软、连贯）：覆盖场 = 天气图 G；细节尺度更大、漂移更慢
+            {
+              float baseH = rmp(wth.g, 1.04 - uCloudCover * 2.80, 1.0);
+              if (baseH > 0.004) {
+                vec2 duvH = cup * 0.66 + vec2(uTime * 0.0086, uTime * 0.0031) + wWarp * 1.15;
+                float pf = texture2D(tDetail, duvH).r;
+                float wl = texture2D(tDetail, duvH * 0.85 + vec2(0.37, 0.11)).g;
+                float ero = texture2D(tDetail, duvH * 2.2 + vec2(0.71, 0.43)).b;
+                float pw = rmp(pf, wl * 0.32, 1.0);              // Perlin 被 Worley 膨胀（形状场）
+                float b = rmp(pw, 1.0 - baseH, 1.0);              // 覆盖率阈值平移
+                float dH = rmp3(b, ero * 0.26, 1.0, 0.0, 1.0);
+                float aH = smoothstep(0.02, 0.58, dH) * fadeH * uCloudAlpha * 0.66;
+                float litH = clamp(0.32 + 0.34 * pw + 0.26 * wl + 0.26 * sd * sd, 0.0, 1.0);
+                vec3 cH = mix(uCloudDark, uCloudLit, smoothstep(0.10, 0.92, litH));
+                cH += uSunCol * (0.22 * pow(sd, 3.0) * (1.0 - dH * 0.55));
+                col = mix(col, cH, aH);
+              }
+            }
+            // 3) 低层积云（厚、团块、朝光有浮雕感）：覆盖场 = 天气图 R；Perlin-Worley 形状 + Worley 侵蚀 + Beer-Powder 光照
+            {
+              float base = rmp(wth.r, 1.02 - uCloudCover * 3.80, 1.0);
+              if (base > 0.004) {
+                vec2 duv = cup * 0.80 + vec2(uTime * 0.0132, uTime * 0.0049) + wWarp * 1.35;
+                float eroK = 0.11 + 0.11 * wth.b;                 // 云型：厚云/湿云边缘侵蚀更强 → 花椰菜碎边
+                vec2 sOff = sunXZ * 0.115;                        // 朝太阳方向偏移（自遮挡 + 浮雕）
+                float pf  = texture2D(tDetail, duv).r;
+                float wl  = texture2D(tDetail, duv * 0.92 + vec2(0.17, 0.41)).g;
+                float ero = texture2D(tDetail, duv * 2.35 + vec2(0.53, 0.29)).b;
+                float pfS = texture2D(tDetail, duv + sOff).r;
+                float wlS = texture2D(tDetail, (duv + sOff) * 0.92 + vec2(0.17, 0.41)).g;
+                float pw  = rmp(pf, wl * 0.32, 1.0);              // Perlin-Worley：Worley 把 Perlin 大形「膨胀」成团块
+                float pwS = rmp(pfS, wlS * 0.32, 1.0);
+                float b   = rmp(pw, 1.0 - base, 1.0);             // 覆盖率阈值平移（Nubis：不是相乘）
+                float bS  = rmp(pwS, 1.0 - base, 1.0);
+                float dC  = rmp3(b, ero * eroK, 1.0, 0.0, 1.0);    // 细 Worley 只咬边缘
+                float dS  = rmp3(bS, ero * eroK, 1.0, 0.0, 1.0);
+                // Beer-Powder（Nubis 光照三件套之二：Beer 自遮挡 + Powder 暗边）+ 方向导数浮雕（朝光面亮、背光面沉）
+                float beer = exp(-dS * 2.9);
+                float powder = 1.0 - exp(-dC * 2.6);
+                float relief = clamp(0.5 + (wl - wlS) * 2.2 + (pf - pfS) * 1.1, 0.0, 1.0);
+                float lit = clamp(beer * (0.30 + 0.70 * relief) * (0.50 + 0.50 * powder) * 1.55, 0.0, 1.25);
+                lit += pow(sd, 5.0) * (1.0 - dC) * 0.55;           // 朝日薄边银边（silver lining）
+                vec3 cL = mix(uCloudDark, uCloudLit, smoothstep(0.06, 0.94, lit));
+                cL += uSunCol * (0.26 * pow(sd, 4.0) * (1.0 - dC * 0.5));
+                float aL = smoothstep(0.02, 0.52, dC) * fadeH * uCloudAlpha * 0.96;
+                col = mix(col, cL, aL);
+              }
+            }
           }
           // 地平线以下平滑过渡到雾色：地形走廊尽头与天空之间不会出现色差缝
           col = mix(col, uFog, smoothstep(0.05, -0.04, h));
@@ -445,7 +537,7 @@ export class SkySystem {
        用不随昼夜回绕的 time（页面运行秒数）驱动：两个不同周期的正弦叠加（210s 主周期 + 88s 次周期），
        约 1 分钟从晴朗过渡到多云，再约 1 分多钟回落；开场时接近晴朗、随后逐渐起云。 */
     const wRaw = 0.5 + 0.5 * (0.68 * Math.sin(ctime * TAU / 210 - 0.95) + 0.32 * Math.sin(ctime * TAU / 88 - 0.5));
-    const cover = 0.045 + 0.225 * Math.pow(wRaw, 1.5);   // v2.7.0：晴朗也留几片孤云，多云峰值 ~0.25（大片云席）
+    const cover = 0.045 + 0.250 * Math.pow(wRaw, 1.5);   // v2.7.0：晴朗也留几片孤云，多云峰值 ~0.25（大片云席）
     this.cloudCover = cover;
     u.uCloudCover.value = cover;
     const cloudLit = mix(mix(sky.mid, [255, 250, 242], 0.66), sunCol, 0.16 + 0.34 * warm);

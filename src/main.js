@@ -17,7 +17,7 @@ const BOOT = { t0: performance.now(), marks: [], firstFrame: 0, frames: 0 };
 const mark = (n) => { BOOT.marks.push([n, +(performance.now() - BOOT.t0).toFixed(1)]); };
 mark("module");
 const $ = (id) => document.getElementById(id);
-const VER = "v2.7.0";
+const VER = "v2.8.1";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");

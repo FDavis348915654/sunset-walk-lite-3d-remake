@@ -299,13 +299,86 @@ function grainMat(mat, amp, key) {
   mat.customProgramCacheKey = () => "grain-" + key;
 }
 
+/* ------------------------------ 流水贴图（v2.8.0） ------------------------------
+   参考 Vlachos 2010《Water Flow in Portal 2》/ Max & Becker 1995「移动纹理平流」：
+   不做流体模拟，而是把一张高频涟漪/泡沫贴图沿流向逐像素平流 + 双相位 + 相位抖动（见 waterFrag）。
+   这里烘一张 256² 可无缝平铺的「数据贴图」（NoColorSpace / DataTexture）：
+     R,G = 顺流拉长 3~4 倍的涟漪高度场梯度（横向 / 纵向斜率；溪水里的细长水纹）
+     B   = 顺流拉长的泡沫丝（阈值化各向异性 fbm → 一缕缕白沫）
+     A   = 各向同性细碎微纹（波光闪点 / 细泡沫）
+   V 轴 = 顺流方向（条纹沿 V 拉长）。所有噪声都是矩形周期的值噪声（Px×Py 周期表）→ 四边无缝。 */
+function flowTexture() {
+  const S = 256;
+  const data = new Uint8Array(S * S * 4);
+  const mkN = (Px, Py, seed) => { const r = mulberry(seed), t = new Float32Array(Px * Py); for (let i = 0; i < Px * Py; i++) t[i] = r(); return { Px, Py, t }; };
+  const samp = (n, u, v) => {
+    const x = u * n.Px, y = v * n.Py, ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+    const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+    const Px = n.Px, Py = n.Py, t = n.t;
+    const x0 = ((ix % Px) + Px) % Px, x1 = (x0 + 1) % Px, y0 = ((iy % Py) + Py) % Py, y1 = (y0 + 1) % Py;
+    const a = t[y0 * Px + x0], b = t[y0 * Px + x1], c = t[y1 * Px + x0], d = t[y1 * Px + x1];
+    return (a + (b - a) * sx) * (1 - sy) + (c + (d - c) * sx) * sy;
+  };
+  const mkFbm = (octs, seed) => {
+    const ns = octs.map(([Px, Py, w], i) => ({ ...mkN(Px, Py, seed + i * 131), w }));
+    return (u, v) => { let a = 0, w = 0; for (const o of ns) { a += o.w * samp(o, u, v); w += o.w; } return a / w; };
+  };
+  // 域扭曲（低频）→ 条纹不是笔直平行线，而是带缓慢弯折
+  const wA = mkFbm([[2, 2, 1], [4, 4, 0.5]], 307), wB = mkFbm([[2, 2, 1], [4, 4, 0.5]], 719);
+  const hF = mkFbm([[5, 2, 0.60], [11, 3, 0.26], [21, 6, 0.14]], 17);      // 涟漪高度场（横向 5 格、纵向 2 格 → 顺流拉长）
+  const fF = mkFbm([[6, 2, 0.54], [12, 3, 0.30], [25, 7, 0.16]], 523);     // 泡沫丝
+  const mF = mkFbm([[9, 9, 0.5], [19, 19, 0.3], [37, 37, 0.2]], 811);      // 微纹（各向同性）
+  const H = new Float32Array(S * S);
+  const F = new Float32Array(S * S), M = new Float32Array(S * S);
+  for (let y = 0; y < S; y++) {
+    const v = y / S;
+    for (let x = 0; x < S; x++) {
+      const u = x / S, i = y * S + x;
+      const du = (wA(u, v) - 0.5) * 0.15, dv = (wB(u, v) - 0.5) * 0.10;
+      H[i] = hF(u + du, v + dv);
+      F[i] = fF(u + du * 1.3, v + dv * 0.8);
+      M[i] = mF(u, v);
+    }
+  }
+  /* ★ v2.8.1：原来斜率按 *0.5 缩放，实测梯度只有 ±0.04~0.17 → 存进 8bit 后集中在 0.42~0.58，
+     片元 `rg*2-1` 出来只剩 ±0.15 的抖动，完全盖不过旧正弦波 → 水流「看不出在流」。
+     现在按实测分位（gu q02/q98 ≈ ±0.16、gv ≈ ±0.043）分别放大，让 rg 铺满 0~1；
+     泡沫丝阈值同步下调（分位中位 0.345、q80 0.54 → smoothstep(0.30,0.55) 约三成面积成缕）。 */
+  let fmn = 1e9, fmx = -1e9;
+  for (let i = 0; i < F.length; i++) { if (F[i] < fmn) fmn = F[i]; if (F[i] > fmx) fmx = F[i]; }
+  const ss = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const GU = 2.8, GV = 10.5;    // 横向 / 顺流方向的梯度放大（把 2%~98% 分位铺到 0.05~0.95）
+  for (let y = 0; y < S; y++) {
+    const ym = ((y - 1 + S) % S) * S, yp = ((y + 1) % S) * S, y0 = y * S;
+    for (let x = 0; x < S; x++) {
+      const xm = (x - 1 + S) % S, xp = (x + 1) % S;
+      const gu = (H[y0 + xp] - H[y0 + xm]) * GU;
+      const gv = (H[yp + x] - H[ym + x]) * GV;
+      const fn = (F[y0 + x] - fmn) / Math.max(1e-6, fmx - fmn);
+      let foam = ss(0.30, 0.56, fn) * (0.55 + 0.45 * M[y0 + x]);
+      const o = (y0 + x) * 4;
+      data[o] = Math.round(clamp(0.5 + gu, 0, 1) * 255);
+      data[o + 1] = Math.round(clamp(0.5 + gv, 0, 1) * 255);
+      data[o + 2] = Math.round(clamp(foam, 0, 1) * 255);
+      data[o + 3] = Math.round(clamp(M[y0 + x], 0, 1) * 255);
+    }
+  }
+  const t = new THREE.DataTexture(data, S, S, THREE.RGBAFormat);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter;
+  t.generateMipmaps = true; t.anisotropy = 4; t.needsUpdate = true;   // 线性数据（不设 SRGB）
+  return t;
+}
+
 /* ------------------------------ 水面 shader ------------------------------ */
 const waterVert = `
   attribute float aDepth;   // 水深（水面高度 − 水下地形高度），由地形网格顶点带下来
-  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth;
+  attribute vec2 aFlow;     // 顺流平流基坐标：世界 (x,z) mod 384 / 64（贴图平铺坐标；顶点里先取模，片元里数值小、mediump 安全）
+  attribute vec2 aTan;      // 河道切向（下游 +z 为正向，xz 单位向量）
+  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth; varying vec2 vFlow; varying vec2 vTan;
   void main(){
     vec4 wp = modelMatrix * vec4(position, 1.0);
-    vWorld = wp.xyz; vUv = uv; vDepth = aDepth;
+    vWorld = wp.xyz; vUv = uv; vDepth = aDepth; vFlow = aFlow; vTan = aTan;
     vec4 mv = viewMatrix * wp;
     vFogDepth = -mv.z;
     gl_Position = projectionMatrix * mv;
@@ -313,9 +386,11 @@ const waterVert = `
 const waterFrag = `
   uniform vec3 uCol, uLight, uSkyTop, uSkyHor, uFogColor, uSunDir, uSunCol, uCamPos, uVegA, uVegB;
   uniform float uTime, uFogNear, uFogFar, uFlow, uOpacity, uSunStr, uWave, uEnvOn;
+  uniform float uStream, uFlowSpeed;      // v2.8.0：顺流强度（溪 1 / 河 0.35）与河心流速（单位/秒）
   uniform samplerCube tEnv, tEnvPrev;
+  uniform sampler2D tFlow;                // 顺流涟漪 / 泡沫丝贴图（见 flowTexture）
   uniform float uEnvBlend;
-  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth;
+  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth; varying vec2 vFlow; varying vec2 vTan;
   void main(){
     vec3 V = normalize(uCamPos - vWorld);
     float t = uTime, px = vWorld.x, pz = vWorld.z, ws = uWave;
@@ -332,7 +407,7 @@ const waterFrag = `
     float a4 = cos((px * 0.31 + pz * 0.95) * 0.285 * ws - w2 * 2.0 + t * 0.85 + 2.1);
     float a5 = cos((px * 0.97 - pz * 0.24) * 0.395 * ws + w1 * 2.4 - t * 0.6 + 2.9);
     float a6 = cos((px * -0.64 - pz * 0.77) * 0.520 * ws + t * 1.1 + 1.1 + w2);
-    vec2 slope =
+    vec2 lslope =
       vec2( 0.86, 0.51) * (a1 * 0.040) +
       vec2(-0.42, 0.91) * (a2 * 0.044) +
       vec2( 0.70,-0.71) * (a3 * 0.034) +
@@ -341,9 +416,39 @@ const waterFrag = `
       vec2(-0.64,-0.77) * (a6 * 0.012);
     /* 水面“风斑”：成片的地方起皱、成片的地方平静如镜；远处细碎波纹逐渐被平均掉 → 更像镜面 */
     float gust = 0.42 + 0.58 * (0.5 + 0.5 * sin(px * 0.016 * ws + pz * 0.012 * ws + 1.1 + 1.4 * sin(pz * 0.0065 * ws - px * 0.008 * ws + 2.7)));
-    slope *= gust * mix(0.38, 1.0, smoothstep(900.0, 120.0, vFogDepth));
+    lslope *= gust * mix(0.38, 1.0, smoothstep(900.0, 120.0, vFogDepth));
     // 浅水区波纹小（贴岸几乎被岸线抹平）、越往深处波纹越足
-    slope *= mix(0.28, 1.0, smoothstep(0.25, 3.2, dep));
+    lslope *= mix(0.28, 1.0, smoothstep(0.25, 3.2, dep));
+
+    /* —— 顺流平流（v2.8.0）：业界做法（Vlachos 2010 双相位 flow-map 平流 / Max & Becker 1995 移动纹理）——
+       旧版只有 6 组各向同性正弦波，相位速度方向杂乱且慢，水面像静止的闪烁镜面、看不出水在流。
+       现在把「顺流拉长的涟漪斜率 + 泡沫丝」贴图沿真实河道切线逐像素平流：
+         · 流向 = 顶点带下来的河道切向 aTan（下游 +z），不顺着弯道就会被岸边挡住穿帮；
+         · 流速剖面 = 河心快、贴岸慢（spd ∝ 0.28→1.0 随水深）→ 河心条纹被拉长、岸边水纹迟缓；
+         · 双相位：两个相差半周期的相位各采一次、三角波权重混合（任一层复位瞬间权重为 0，不跳变）；
+         · 相位抖动：低频谱相位偏移让不同位置错开复位时刻，整条溪不会一起「呼吸」；
+         · 第二相位再错开 (0.37, 0.21) 个贴图，打散两层重合时的节拍感。
+       一个周期 CYCLE 秒内贴图最多漂 ~2 张贴图（TILE=64 单位），拉伸在可读范围内。 */
+    const float FCYC = 2.1, FTILE = 64.0;
+    vec2 fdir = normalize(vTan + vec2(1e-4, 0.0));
+    float fspd = uFlowSpeed * mix(0.28, 1.0, smoothstep(0.04, 1.25, dep));
+    float jit = 0.5 + 0.5 * sin(vFlow.y * 1.9 + vFlow.x * 3.1 + 1.3) * sin(vFlow.y * 4.3 - vFlow.x * 2.3 + 0.4);
+    float fph = t / FCYC + 0.55 * jit;
+    float fp0 = fract(fph), fp1 = fract(fph + 0.5);
+    float fw0 = 1.0 - abs(2.0 * fp0 - 1.0);
+    float fadv = fspd * FCYC / FTILE;
+    vec4 fA = texture2D(tFlow, vFlow - fdir * fadv * (fp0 - 0.5));
+    vec4 fB = texture2D(tFlow, vFlow - fdir * fadv * (fp1 - 0.5) + vec2(0.37, 0.21));
+    vec2 rsl = mix(fA.rg, fB.rg, fw0) * 2.0 - 1.0;       // (横向, 顺流) 涟漪斜率
+    float ffoam = mix(fA.b, fB.b, fw0);                  // 顺流泡沫丝
+    float fmicro = mix(fA.a, fB.a, fw0);                 // 细碎微纹
+    float fStr = uStream * mix(0.55, 1.0, smoothstep(0.08, 1.0, dep)) * mix(0.30, 1.0, smoothstep(900.0, 120.0, vFogDepth));
+    vec2 fside = vec2(-fdir.y, fdir.x);
+    // v2.8.1：顺流涟漪斜率放大到 0.42（旧 0.105 且贴图 rg 幅度只有 ±0.15，等于没有）；溪水里旧正弦波退到 0.42 权重让位给顺流纹理
+    vec2 slope = lslope * mix(1.0, 0.42, clamp(uStream, 0.0, 1.0))
+               + (fdir * rsl.y + fside * rsl.x) * (0.42 * fStr);
+    // 顺流的「波峰/波谷」亮度场：波峰（朝向下游一侧）亮、波谷暗 —— 同时调制水体与倒影，任何角度看都有一条条亮暗带往下游走
+    float fCrest = clamp(0.5 + rsl.y * 0.62 + rsl.x * 0.26 + (fmicro - 0.5) * 0.55, 0.0, 1.0);
     vec3 n = normalize(vec3(slope.x, 1.0, slope.y));
     vec3 R = reflect(-V, n);
     /* 倒影（v2.5.2）：环境立方体贴图 = 水面附近实拍的一圈场景（天空穹顶 / 云 / 晚霞 / 远山 / 岸边树线 / 路灯…），
@@ -356,6 +461,7 @@ const waterFrag = `
       vec3 Rd2 = normalize(Rd + vec3(slope.x, 0.0, slope.y) * 0.16);
       vec3 Rd3 = normalize(Rd + vec3(0.035, 0.0, -0.022));
       reflLin = textureCube(tEnv, Rd).rgb * 0.54 + textureCube(tEnv, Rd2).rgb * 0.30 + textureCube(tEnv, Rd3).rgb * 0.16;
+      reflLin *= mix(1.0, 0.62 + 0.78 * fCrest, uStream);   // 倒影叠顺流明暗带（溪水从远处看也能看出水在往下游淌）
       /* 新旧倒影交叉淡入（uEnvBlend 0→1）。
          ★ 旧倒影必须用「完全相同的 3 次采样与权重」：之前旧图只采 1 次 Rd，交换瞬间滤波方式一变，
            即使 blend=0 画面也会突然变一下 —— 那就是「隔一会儿跳一次」的根因。
@@ -392,18 +498,27 @@ const waterFrag = `
     // 俯视也能看到水下的柔和明暗斑纹（交叉波乘积 → 斑块状），不至于是一整块平色
     body += uLight * (0.5 + 0.5 * (a3 * a4 + a2 * a5)) * 0.055;
     body += uLight * (0.5 + 0.5 * (a1 * a5 + a2 * a4)) * 0.030;
+    // 顺流带来的明暗带（与反射/高光一起往下游走）与细碎波光
+    body *= 1.0 + (fCrest - 0.5) * 0.85 * clamp(uStream, 0.0, 1.0);
+    body += uLight * ((fmicro - 0.5) * 0.10 + (fCrest - 0.5) * 0.10) * fStr;
     vec3 colL = mix(pow(max(body, 0.0), vec3(2.2)), reflLin, fres);
     /* 太阳波光：锐利的小亮斑叠在倒影上（波峰闪动），比立方体分辨率能给出的亮斑高光更“闪” */
     float sunRef = max(dot(R, uSunDir), 0.0);
     float glint = pow(sunRef, 200.0) * 1.7 + pow(sunRef, 40.0) * 0.055;
     float ripple = 0.62 + 0.38 * (a3 * a5 + a4 * a6);
     colL += pow(max(uSunCol, 0.0), vec3(2.2)) * glint * ripple * uSunStr * 1.5;
-    /* 岸线：浅水处一圈随波轻拍的白色浪沫（按水深分布，沿水线断续起伏） */
-    float lap = 0.5 + 0.5 * sin(pz * 0.115 - t * uFlow * 1.9 + sin(px * 0.09) * 2.2 + dep * 1.4)
-              + 0.28 * sin(px * 0.21 + pz * 0.17 - t * 0.8);
-    float foam = smoothstep(0.85, 0.12, dep) * clamp(lap, 0.0, 1.25);
-    vec3 foamS = mix(uLight, uSunCol, 0.22) * 1.02;
-    colL = mix(colL, pow(max(foamS, 0.0), vec3(2.2)), clamp(foam * 0.34, 0.0, 0.36));
+    /* 白沫（v2.8.0 全部改成顺流平流，泡沫跟着水一起走）：
+       · 岸边：贴岸浅水带被平流泡沫丝「啃」出断续白边（不再是一圈均匀光环）；
+       · 溪心：浅滩/急流处被拉长的白沫缕，沿流向漂（只在小溪等 uStream 高的水面出现）。 */
+    float bank = smoothstep(0.95, 0.10, dep);
+    float shoreFoam = bank * (0.30 + 0.70 * smoothstep(0.20, 0.62, ffoam));
+    // 溪心白沫缕（浅滩急流）：覆盖更宽、更白，随低频谱斑块断续出现
+    float rift = smoothstep(0.48, 0.84, ffoam) * smoothstep(0.10, 0.55, dep) * clamp(uStream, 0.0, 1.0)
+               * (0.50 + 0.50 * smoothstep(-0.30, 0.45, sin(vFlow.y * 1.3 + vFlow.x * 2.6 + 0.7)));
+    float foam = clamp(shoreFoam * 0.44 + rift * (0.58 + 0.30 * fmicro), 0.0, 0.66);   // 乘微纹把大块白沫打碎成泡沫质感
+    vec3 foamS = mix(uLight, uSunCol, 0.22) * 1.18;
+    foamS = max(foamS, vec3(0.16, 0.19, 0.22));          // 夜里也保留一点可读的月光白
+    colL = mix(colL, pow(max(foamS, 0.0), vec3(2.2)), foam);
     /* 雾：远处水面融进雾色（线性空间） */
     float f = smoothstep(uFogNear, uFogFar, vFogDepth);
     colL = mix(colL, pow(max(uFogColor, 0.0), vec3(2.2)), f);
@@ -431,6 +546,7 @@ export class TerrainSystem {
     grainMat(this.terrainMat, 0.070, "terrain");
     this.roadMat = new THREE.MeshLambertMaterial({ map: roadTexture(), color: 0xffffff, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
     grainMat(this.roadMat, 0.045, "road");
+    this.flowTex = flowTexture();   // 顺流涟漪 / 泡沫数据贴图（溪、河共用）
 
     const mkWater = () => new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: false,
@@ -442,14 +558,18 @@ export class TerrainSystem {
         uFogColor: { value: new THREE.Vector3(1, 1, 1) }, uTime: { value: 0 },
         uFogNear: { value: 130 }, uFogFar: { value: 1180 }, uFlow: { value: 34 }, uOpacity: { value: 0.9 }, uWave: { value: 1 },
         uVegA: { value: new THREE.Vector3(0.05, 0.11, 0.05) }, uVegB: { value: new THREE.Vector3(0.18, 0.19, 0.08) },
-        uEnvOn: { value: 0 }, tEnv: { value: null }, tEnvPrev: { value: null }, uEnvBlend: { value: 1 }   // 环境立方体贴图倒影（见 reflect.js）
+        uEnvOn: { value: 0 }, tEnv: { value: null }, tEnvPrev: { value: null }, uEnvBlend: { value: 1 },  // 环境立方体贴图倒影（见 reflect.js）
+        tFlow: { value: this.flowTex }, uStream: { value: 0 }, uFlowSpeed: { value: 30 }   // 顺流平流（v2.8.0）
       },
       vertexShader: waterVert, fragmentShader: waterFrag
     });
     // uFlow 调小到原来的 ~1/15：溪水约 0.85 m/s、河水约 0.6 m/s，画面是缓缓流动而不是急流
     // uWave：溪流窄而浅 → 波纹更细更密（1.2）；湖/河开阔 → 大而缓的水面起伏（0.72）
+    // v2.8.0：溪流顺流平流全开（uStream=1，河心 ~0.9m/s）；河/湖是开阔缓流只带一点（0.35，~0.24m/s）
     this.creekMat = mkWater(); this.creekMat.uniforms.uFlow.value = 2.6; this.creekMat.uniforms.uOpacity.value = 0.88; this.creekMat.uniforms.uWave.value = 1.2;
+    this.creekMat.uniforms.uStream.value = 1.0; this.creekMat.uniforms.uFlowSpeed.value = 92;
     this.riverMat = mkWater(); this.riverMat.uniforms.uFlow.value = 1.8; this.riverMat.uniforms.uOpacity.value = 0.93; this.riverMat.uniforms.uWave.value = 0.72;
+    this.riverMat.uniforms.uStream.value = 0.35; this.riverMat.uniforms.uFlowSpeed.value = 24;
   }
 
   _buildSection(k) {
@@ -534,13 +654,19 @@ export class TerrainSystem {
     {
       const W = CREEK_HALF * WATER_EDGE, UC = [-1, -0.5, 0, 0.5, 1];
       const p = new Float32Array(rows * UC.length * 3), uv = new Float32Array(rows * UC.length * 2), dep = new Float32Array(rows * UC.length), id = [];
+      const flw = new Float32Array(rows * UC.length * 2), tanA = new Float32Array(rows * UC.length * 2);
+      const wrap384 = (v) => ((v % 384) + 384) % 384 / 64;
       for (let r = 0; r < rows; r++) {
         const z = z0 + r * DZ, cx = creekX(z), y = creekSurf(z);
+        // 河道切向（下游 +z）：中心线差分 dx/dz → 归一化 (tx, tz)
+        const dxt = creekX(z + 6) - creekX(z - 6), tl = Math.hypot(dxt, 12) || 1, tx = dxt / tl, tz = 12 / tl;
         for (let i = 0; i < UC.length; i++) {
-          const x = cx + UC[i] * W, o = (r * UC.length + i) * 3;
+          const x = cx + UC[i] * W, o = (r * UC.length + i) * 3, k2 = (r * UC.length + i) * 2;
           p[o] = x; p[o + 1] = y; p[o + 2] = z;
           dep[r * UC.length + i] = Math.max(0, y - groundH(x, z));      // 水深：水面 − 水下地形
-          uv[(r * UC.length + i) * 2] = (UC[i] + 1) * 0.5; uv[(r * UC.length + i) * 2 + 1] = z / 60;
+          uv[k2] = (UC[i] + 1) * 0.5; uv[k2 + 1] = z / 60;
+          flw[k2] = wrap384(x); flw[k2 + 1] = wrap384(z);
+          tanA[k2] = tx; tanA[k2 + 1] = tz;
           if (r < ROWS && i < UC.length - 1) {
             const a = r * UC.length + i, b = a + 1, c2 = a + UC.length, d = c2 + 1;
             id.push(a, c2, b, b, c2, d);
@@ -551,6 +677,8 @@ export class TerrainSystem {
       cg.setAttribute("position", new THREE.BufferAttribute(p, 3));
       cg.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
       cg.setAttribute("aDepth", new THREE.BufferAttribute(dep, 1));
+      cg.setAttribute("aFlow", new THREE.BufferAttribute(flw, 2));
+      cg.setAttribute("aTan", new THREE.BufferAttribute(tanA, 2));
       cg.setIndex(id); cg.computeBoundingSphere();
       const creek = new THREE.Mesh(cg, this.creekMat);
       creek.renderOrder = 2; creek.matrixAutoUpdate = false;
@@ -562,13 +690,18 @@ export class TerrainSystem {
     {
       const RSTEP = 3, rrows = ROWS / RSTEP + 1, UC = [-1, -0.7, -0.35, 0, 0.35, 0.7, 1];
       const p = new Float32Array(rrows * UC.length * 3), uv = new Float32Array(rrows * UC.length * 2), dep = new Float32Array(rrows * UC.length), id = [];
+      const flw = new Float32Array(rrows * UC.length * 2), tanA = new Float32Array(rrows * UC.length * 2);
+      const wrap384 = (v) => ((v % 384) + 384) % 384 / 64;
       for (let r = 0; r < rrows; r++) {
         const z = z0 + r * RSTEP * DZ, rx = riverX(z), rw = riverHalf(z) * WATER_EDGE, y = riverSurf(z);
+        const dxt = riverX(z + 12) - riverX(z - 12), tl = Math.hypot(dxt, 24) || 1, tx = dxt / tl, tz = 24 / tl;
         for (let i = 0; i < UC.length; i++) {
-          const x = rx + UC[i] * rw, o = (r * UC.length + i) * 3;
+          const x = rx + UC[i] * rw, o = (r * UC.length + i) * 3, k2 = (r * UC.length + i) * 2;
           p[o] = x; p[o + 1] = y; p[o + 2] = z;
           dep[r * UC.length + i] = Math.max(0, y - groundH(x, z));
-          uv[(r * UC.length + i) * 2] = (UC[i] + 1) * 0.5; uv[(r * UC.length + i) * 2 + 1] = z / 120;
+          uv[k2] = (UC[i] + 1) * 0.5; uv[k2 + 1] = z / 120;
+          flw[k2] = wrap384(x); flw[k2 + 1] = wrap384(z);
+          tanA[k2] = tx; tanA[k2 + 1] = tz;
           if (r < rrows - 1 && i < UC.length - 1) {
             const a = r * UC.length + i, b = a + 1, c2 = a + UC.length, d = c2 + 1;
             id.push(a, c2, b, b, c2, d);
@@ -579,6 +712,8 @@ export class TerrainSystem {
       rg.setAttribute("position", new THREE.BufferAttribute(p, 3));
       rg.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
       rg.setAttribute("aDepth", new THREE.BufferAttribute(dep, 1));
+      rg.setAttribute("aFlow", new THREE.BufferAttribute(flw, 2));
+      rg.setAttribute("aTan", new THREE.BufferAttribute(tanA, 2));
       rg.setIndex(id); rg.computeBoundingSphere();
       const river = new THREE.Mesh(rg, this.riverMat);
       river.renderOrder = 2; river.matrixAutoUpdate = false;
