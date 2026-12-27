@@ -135,8 +135,9 @@ function buildRidge(radius, baseAngle, ampAngle, cycles, seed, segments) {
 function cloudNoiseTex(size = 256) {
   const data = new Uint8Array(size * size * 4);
   const chans = [
-    { seed: 11, oct: [[4, 0.50], [8, 0.27], [16, 0.15], [32, 0.08]] },    // R：云的大形
-    { seed: 23, oct: [[8, 0.50], [16, 0.28], [32, 0.15], [64, 0.07]] },   // G：边缘细节
+    // R：云的大形（v2.7.0：基频 4 → 2，权重更集中在最低频 → 天上是「一大片一大片」的云团/云席，而不是一堆小碎云）
+    { seed: 11, oct: [[2, 0.56], [4, 0.26], [8, 0.12], [16, 0.06]] },
+    { seed: 23, oct: [[8, 0.50], [16, 0.28], [32, 0.15], [64, 0.07]] },   // G：边缘细节（云席边缘的鼓包/毛边）
     { seed: 37, oct: [[6, 0.45], [12, 0.28], [24, 0.17], [48, 0.10]] }    // B：卷云细丝
   ];   // 只用 RGB 三通道（A 空着，少算 1/4 的烘焙时间）
   const px = new Float32Array(size * size);
@@ -178,6 +179,9 @@ export class SkySystem {
     this.scene = scene;
     this.camera = camera;
     this.q = quality;
+    // 雾距（v2.6.4 流式视野扩大）：桌面看得到更远的湖/山（fogFar 2900 ≈ 80m）；触屏保守一些
+    this.fogNear = quality.fogNear || 420;
+    this.fogFar = quality.fogFar || 1900;
     const now = skyAt(0.4);
 
     /* —— 穹顶（云：三层球壳 + fbm 贴图采样，见 cloudNoiseTex 注释） —— */
@@ -215,9 +219,11 @@ export class SkySystem {
            贴地平线时交点自然收拢 → 云有天空穹面的透视弧度，而不是糊在一块平板上。 */
         float shellT(float y, float k, float c){ return k * (sqrt(y * y + 2.0 * c + c * c) - y); }
         float cloudDens(vec2 uv){
-          // 细节层比大形层多一个反向慢漂：云团一边平移一边缓慢变形（不是一张贴图硬平移）
-          return texture2D(tNoise, uv).r * 0.70
-               + texture2D(tNoise, uv * 2.6 + vec2(0.31, 0.17) + vec2(uTime * 0.0035, -uTime * 0.0022)).g * 0.30;
+          // 大形（R，基频 2，一大片一大片）为主 + 细节（G）只在边缘啃出鼓包与毛边。
+          // 细节层多一个反向慢漂：云席一边平移一边缓慢变形（不是一张贴图硬平移）。
+          // ★ v2.7.0：R 权重 0.70→0.78、细节采样 2.6→2.2 倍频，减少「碎棉絮」感 → 大块云席 + 清晰边界
+          return texture2D(tNoise, uv).r * 0.78
+               + texture2D(tNoise, uv * 2.2 + vec2(0.31, 0.17) + vec2(uTime * 0.0035, -uTime * 0.0022)).g * 0.22;
         }
         /* 一层云壳：自遮挡 = 朝太阳方向偏移采样（朝光侧亮、背光侧沉）；返回 rgb + 覆盖率 */
         vec4 cloudShell(vec3 d, float k, float c, float drift, float cover, float rimK, float sl, vec2 sunXZ){
@@ -225,12 +231,11 @@ export class SkySystem {
           vec2 uv = d.xz * shellT(d.y, k, c) + vec2(uTime * 0.022, uTime * 0.008) * drift;
           float n = cloudDens(uv);
           float nS = cloudDens(uv + sunXZ * sl);
-          /* 覆盖率阈值（v2.5.6 重新标定）：原来 th = 0.53 - cover*0.22，而云噪声 n=0.7R+0.3G 的分布是
-             中位 0.50、q90 0.64、q98 0.74 —— 阈值几乎不随 cover 动，导致「晴朗」时也有 ~19% 的云量权重（满屏碎云）。
-             改为 th = 0.80 - 1.02*cover：cover=0.025 时几乎无云（<1%）；0.10 时几缕淡云；
-             0.20 时约两成天空有云；0.26 时约三成（成团散落的积云）。 */
+          /* 覆盖率阈值：th = 0.80 - 1.02*cover（沿用 v2.5.6 标定；v2.7.0 换了大形噪声后分布中位 ~0.52、q90 ~0.71）：
+             cover=0.05 时约 5%（几片孤云）、0.12 约 12%、0.20 约 28%、0.26 约 42%（大片云席之间露出大片蓝天）。
+             边缘过渡从 0.15 收到 0.11：大块云席的边界干脆清楚、不像雾一样散开。 */
           float th = 0.80 - 1.02 * cover;
-          float cov = smoothstep(th, th + 0.15, n);
+          float cov = smoothstep(th, th + 0.11, n);
           float lit = clamp(0.46 + (n - nS) * 3.8 + (1.0 - n) * 0.34, 0.0, 1.0);
           vec3 c3 = mix(uCloudDark, uCloudLit, smoothstep(0.05, 0.95, lit));
           c3 += uSunCol * rimK * (1.0 - cov * 0.30);
@@ -432,14 +437,15 @@ export class SkySystem {
     u.uGlow.value = vis * (0.28 + (1 - clamp(e, 0, 1)) * 0.95);
     u.uBand.value = clamp((0.55 - e) / 0.55, 0, 1) * vis;
     u.uFog.value.set(clamp(fogC[0], 0, 255) / 255, clamp(fogC[1], 0, 255) / 255, clamp(fogC[2], 0, 255) / 255);
-    // 程序化云：云量与云色跟随时段/太阳色/夜色
-    u.uTime.value = time;
+    // 程序化云：云量与云色跟随时段/太阳色/夜色（_tOverride 仅给自动化截图固定「天气相位」用：不传则用 time）
+    const ctime = this._tOverride === undefined ? time : this._tOverride;
+    u.uTime.value = ctime;
     /* 云量（v2.5.6）：不再固定在 0.27 左右，而是像一个「天气」慢周期在摆动——
        晴朗（几乎无云，约 0.03，蓝天为主、只剩几缕极淡的丝）↔ 多云（成团散落的积云，最高约 0.26）。
        用不随昼夜回绕的 time（页面运行秒数）驱动：两个不同周期的正弦叠加（210s 主周期 + 88s 次周期），
        约 1 分钟从晴朗过渡到多云，再约 1 分多钟回落；开场时接近晴朗、随后逐渐起云。 */
-    const wRaw = 0.5 + 0.5 * (0.68 * Math.sin(time * TAU / 210 - 0.95) + 0.32 * Math.sin(time * TAU / 88 - 0.5));
-    const cover = 0.025 + 0.235 * Math.pow(wRaw, 1.5);
+    const wRaw = 0.5 + 0.5 * (0.68 * Math.sin(ctime * TAU / 210 - 0.95) + 0.32 * Math.sin(ctime * TAU / 88 - 0.5));
+    const cover = 0.045 + 0.225 * Math.pow(wRaw, 1.5);   // v2.7.0：晴朗也留几片孤云，多云峰值 ~0.25（大片云席）
     this.cloudCover = cover;
     u.uCloudCover.value = cover;
     const cloudLit = mix(mix(sky.mid, [255, 250, 242], 0.66), sunCol, 0.16 + 0.34 * warm);
@@ -451,7 +457,7 @@ export class SkySystem {
     // 云的通透度也随云量：晴朗时剩下的薄云更淡（免得太空也有存在感），多云时接近满不透明
     u.uCloudAlpha.value = (0.86 - sky.night * 0.45) * (0.88 + 0.12 * clamp(e * 1.3, 0, 1)) * (0.55 + 0.45 * clamp(cover / 0.16, 0, 1));
     // 云影：白天有云时地面/树冠上有缓慢漂移的柔和暗斑，入夜归零
-    ATM.uCloudT.value = time;
+    ATM.uCloudT.value = ctime;
     ATM.uCloudSh.value = clamp((e - 0.02) * 3.0, 0, 1) * 0.34 * (0.12 + 1.9 * cover);   // 云影随云量：晴天几乎没有云影
     this.dome.position.copy(camPos);
 
@@ -536,8 +542,8 @@ export class SkySystem {
     /* 雾 */
     if (fog) {
       setCol(fog.color, mix(fogC, sky.top, 0.06));
-      fog.near = 420;
-      fog.far = 1900;
+      fog.near = this.fogNear;
+      fog.far = this.fogFar;
     }
     return { e, vis, warm, level, sunDir: sdir, sunCol };
   }

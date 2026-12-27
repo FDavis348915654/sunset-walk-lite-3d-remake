@@ -17,7 +17,7 @@ const BOOT = { t0: performance.now(), marks: [], firstFrame: 0, frames: 0 };
 const mark = (n) => { BOOT.marks.push([n, +(performance.now() - BOOT.t0).toFixed(1)]); };
 mark("module");
 const $ = (id) => document.getElementById(id);
-const VER = "v2.6.0";
+const VER = "v2.7.0";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -36,7 +36,10 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = TOUCH ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
 
-const quality = { touch: TOUCH, dpr: 1, shadowSize: TOUCH ? 1024 : 2048 };
+const quality = { touch: TOUCH, dpr: 1, shadowSize: TOUCH ? 1024 : 2048, fogNear: TOUCH ? 420 : 520, fogFar: TOUCH ? 1900 : 2900 };
+/* 植被视野锥（v2.7.0）：{ far: 雾距 + 余量, halfTan: tan(水平 FOV/2) }，resize() 里更新 halfTan；
+   Vegetation.update 用它把「相机朝向视锥内、雾距之前」的远景低模块也流式加载进来 */
+const vegView = { far: quality.fogFar + 90, halfTan: 0.9 };
 let vw = innerWidth, vh = innerHeight;
 let resScale = 1;   // 自适应分辨率系数（帧时间持续偏高时自动降内部分辨率，最低 0.70）
 /* 后期通道（HDR 缓冲 → 泛光 + 太阳光柱 + 色调映射 + 调色）；WebGL2 下 HalfFloat 缓冲，不支持时回退 RGBA8 */
@@ -44,7 +47,7 @@ const post = new PostFX(renderer, TOUCH);
 mark("renderer+post");
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.Fog(0xffffff, 130, 1180);
+scene.fog = new THREE.Fog(0xffffff, quality.fogNear, quality.fogFar);
 /* 水面环境倒影：低分辨率立方体贴图（实拍天空/云/远山/树线），每帧最多拍一个面（v2.5.2） */
 const envRefl = new EnvReflect(renderer, scene, { touch: TOUCH, hdr: post.hdr });
 let envOn = false;
@@ -70,6 +73,7 @@ function resize() {
   camera.fov = THREE.MathUtils.radToDeg(vfov);
   camera.aspect = ar; camera.updateProjectionMatrix();
   topCam.aspect = ar; topCam.updateProjectionMatrix();
+  vegView.halfTan = Math.tan(hfov / 2);   // 植被视野锥半角随宽高比更新（竖屏/宽屏都刚好盖住画面横向可视范围）
 }
 addEventListener("resize", resize);
 
@@ -95,7 +99,8 @@ mark("sky");
 const terrain = new TerrainSystem(scene);
 terrain.setEnv(envRefl.texture, 0);   // 先解析近似；第一轮立方体面拍完后切到实拍倒影
 mark("terrain");
-const veg = new Vegetation(scene, { isPicked: (id) => picked.has(id), radius: TOUCH ? 2 : 3 });
+const veg = new Vegetation(scene, { isPicked: (id) => picked.has(id), radius: TOUCH ? 3 : 5 });
+const VIEW_AHEAD = Math.ceil(quality.fogFar / 240) + 1;   // 地形前方分段数（覆盖到雾的尽头）
 mark("veg");
 const peers = new PeerViews(scene);
 const life = new AmbientLife(scene, quality);
@@ -652,12 +657,12 @@ function render(dt) {
 
   const skyInfo = sky.update(activeCam.position, focus, clock, anim, curSky, scene.fog);
 
-  // 地形走廊（沿 z 方向分段维护）
-  terrain.update(cam.z);
+  // 地形走廊（沿 z 方向分段维护，前方覆盖到雾的尽头）
+  terrain.update(cam.z, VIEW_AHEAD);
   terrain.updateLook(curSky, anim, scene.fog.near, scene.fog.far, activeCam.position, skyInfo);
 
-  // 植被区块 / 路灯
-  veg.update(cam.x, cam.z, anim);
+  // 植被区块 / 路灯（yaw + vegView：圆环 + 视野锥远景流式加载，朝向前方的块优先）
+  veg.update(cam.x, cam.z, anim, false, cam.yaw, vegView);
   veg.setLamp(W.lampLevel(clock));
 
   // 联机伙伴
@@ -762,8 +767,8 @@ cam.z = 40; cam.x = W.pathX(40); cam.yaw = Math.atan2(W.pathX(180) - W.pathX(40)
    ③ 编译完成前 loop 直接让出主线程（不画、不跑 update）；面纱与按钮都能点，点了会排队
    ④ 编译完成 → ready → 如果有排队的开始就立刻开始，随后正常出帧 */
 let ready = false, pendingStart = false, pendingOpts = null;
-terrain.update(cam.z);
-veg.update(cam.x, cam.z, 0, true);   // flush：首帧把可见区块一次补齐
+terrain.update(cam.z, VIEW_AHEAD);
+veg.update(cam.x, cam.z, 0, true, cam.yaw, vegView);   // flush：内圈当帧建好，外圈 + 视野锥远景流式加载（见 Vegetation.update）
 mark("warmWorld");
 (function prepareShaders() {
   const r = renderer, canAsync = typeof r.compileAsync === "function";

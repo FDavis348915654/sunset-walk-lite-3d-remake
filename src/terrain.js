@@ -74,6 +74,43 @@ export function terrainSurfH(x, z) {
   return (1 - t) * hA1 + gamma * hB0 + delta * hB1;
 }
 
+/** 批量地形表面采样器（v2.6.1）：给密草这类「每区块上万次落点」用。
+ *  按 8 单位一行预存该行各列的绝对 x 与 groundH 高度（与 terrainSurfH 同一套 columnsAt / 三角剖分），
+ *  之后每次查询只做插值 + 线性扫描，免去 columnsAt 与 4 次 groundH 调用（实测 2.38µs → ~0.2µs/次）。
+ *  用法：const surf = makeSurfSampler(z0, z1); surf(x, z); z1 - z0 不要超过几十个区块，用完即弃。 */
+export function makeSurfSampler(z0, z1) {
+  const r0 = Math.floor(z0 / DZ) - 1, r1 = Math.floor(z1 / DZ) + 2;
+  const R = r1 - r0 + 1, N = NCOL;
+  const xs = new Float32Array(R * N), hs = new Float32Array(R * N);
+  const tmp = new Float32Array(N + 2);
+  for (let r = 0; r < R; r++) {
+    const zr = (r0 + r) * DZ, n = columnsAt(zr, tmp), px = pathX(zr);
+    for (let i = 0; i < n; i++) {
+      const x = px + tmp[i];
+      xs[r * N + i] = x; hs[r * N + i] = groundH(x, zr);
+    }
+  }
+  return function surf(x, z) {
+    let r = Math.floor(z / DZ) - r0;
+    if (r < 0) r = 0; else if (r > R - 2) r = R - 2;
+    const t = clamp((z - r * DZ - r0 * DZ) / DZ, 0, 1);
+    const oA = r * N, oB = oA + N;
+    let i = 0;
+    while (i < N - 2 && xs[oA + i + 1] + (xs[oB + i + 1] - xs[oA + i + 1]) * t < x) i++;
+    const xA0 = xs[oA + i], xA1 = xs[oA + i + 1], xB0 = xs[oB + i], xB1 = xs[oB + i + 1];
+    const hA0 = hs[oA + i], hA1 = hs[oA + i + 1], hB0 = hs[oB + i], hB1 = hs[oB + i + 1];
+    const xcut = xA1 + (xB0 - xA1) * t;               // 对角线 A_{i+1} → B_i 在当前 z 的 x
+    if (x <= xcut) {
+      const d = xA0 - xA1;
+      const alpha = d === 0 ? 0 : clamp((x - xcut) / d, 0, 1 - t);
+      return alpha * hA0 + (1 - t - alpha) * hA1 + t * hB0;
+    }
+    const den = xB1 - xB0;
+    const delta = den === 0 ? 0 : clamp((x - xcut) / den, 0, t);
+    return (1 - t) * hA1 + (t - delta) * hB0 + delta * hB1;
+  };
+}
+
 const _c = new THREE.Color();
 const ss = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 /* 地表配色（v2.5.0 重写）：不再是一整片“傻绿”，按多尺度地貌噪声 + 林下/向阳 + 坡度 + 花海 + 岸边分区块上色：
@@ -562,10 +599,10 @@ export class TerrainSystem {
     this.sections.delete(k);
   }
 
-  /** 按相机 z 维护走廊：前方远、后方近 */
-  update(camZ) {
+  /** 按相机 z 维护走廊：前方远、后方近。aheadSec：前方保留的分段数（默认 8；流式视野扩大后由 main 按雾距传入） */
+  update(camZ, aheadSec = 8) {
     const kc = Math.floor(camZ / SEC);
-    const lo = kc - 3, hi = kc + 8;
+    const lo = kc - 3, hi = kc + aheadSec;
     for (let k = lo; k <= hi; k++) if (!this.sections.has(k)) this._buildSection(k);
     for (const k of this.sections.keys()) if (k < lo - 2 || k > hi + 2) this._removeSection(k);
   }
