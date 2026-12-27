@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#f2b27a">
+<link rel="icon" href="data:,">
+<title>走到日落 · Three.js 重制版</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#1b2138;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
+    color:#3b3128;user-select:none;-webkit-user-select:none;touch-action:none;overscroll-behavior:none}
+  #scene{display:block;width:100%;height:100%;touch-action:none;outline:none}
+  .ui{position:fixed;z-index:5;pointer-events:none}
+  button{font-family:inherit;cursor:pointer;border:none;outline:none}
+  .glass{background:rgba(255,250,240,.88);
+    box-shadow:0 6px 22px rgba(90,55,30,.16);border:1px solid rgba(255,255,255,.6)}
+
+  #hud{top:calc(12px + env(safe-area-inset-top));left:calc(12px + env(safe-area-inset-left));
+    padding:9px 14px;border-radius:18px;display:flex;gap:13px;align-items:center;font-size:12px;line-height:1.25}
+  #hud b{display:block;font-size:16px;font-weight:700;color:#4a3524;letter-spacing:.3px}
+  #hud span{font-size:10.5px;color:#9a836c}
+  #hud .sep{width:1px;height:26px;background:rgba(90,60,35,.14)}
+
+  #tools{top:calc(12px + env(safe-area-inset-top));right:calc(12px + env(safe-area-inset-right));
+    display:flex;gap:8px;pointer-events:auto}
+  .tbtn{width:42px;height:42px;border-radius:14px;font-size:17px;color:#5a4330;
+    display:flex;align-items:center;justify-content:center;transition:transform .12s,background .2s}
+  .tbtn:active{transform:scale(.9)}
+  .tbtn.on{background:rgba(255,222,170,.95)}
+
+  #caption{left:50%;transform:translateX(-50%);bottom:calc(28px + env(safe-area-inset-bottom));
+    max-width:min(82vw,560px);padding:10px 20px;border-radius:22px;font-size:14px;letter-spacing:.4px;
+    text-align:center;opacity:0;transition:opacity .8s;line-height:1.55;
+    background:rgba(30,28,40,.74);color:#fff8ee}
+  #caption.show{opacity:1}
+  #hint{left:50%;transform:translateX(-50%) translateY(8px);bottom:calc(92px + env(safe-area-inset-bottom));
+    padding:9px 18px;border-radius:20px;font-size:13px;background:rgba(40,32,26,.78);color:#fff;
+    opacity:0;transition:opacity .25s,transform .25s;white-space:nowrap}
+  #hint.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  #hint em{font-style:normal;background:rgba(255,255,255,.22);border-radius:6px;padding:1px 7px;margin-right:7px;font-size:11px}
+  #toast{top:calc(80px + env(safe-area-inset-top));left:50%;transform:translate(-50%,-14px);
+    padding:11px 20px;border-radius:18px;opacity:0;transition:opacity .35s,transform .35s;
+    font-size:14px;white-space:nowrap;background:rgba(255,246,224,.95);color:#6b4c30}
+  #toast.show{opacity:1;transform:translate(-50%,0)}
+  #toast b{color:#c47a3c}
+
+  /* 自己发出的表情：屏幕中间偏下，轻飘一下 */
+  #myEmote{position:fixed;left:50%;top:62%;z-index:9;pointer-events:none;width:58px;height:58px;
+    display:flex;align-items:center;justify-content:center;font-size:31px;line-height:1;
+    background:rgba(255,250,240,.96);border:2.5px solid rgba(150,96,62,.55);border-radius:16px;
+    box-shadow:0 6px 20px rgba(40,30,20,.22);opacity:0;transform:translate(-50%,-50%) scale(.6);
+    font-family:'Apple Color Emoji','Segoe UI Emoji','Noto Color Emoji',sans-serif}
+  #myEmote.show{animation:emotePop 2.8s ease-out forwards}
+  @keyframes emotePop{
+    0%{opacity:0;transform:translate(-50%,-50%) scale(.5)}
+    6%{opacity:1;transform:translate(-50%,-50%) scale(1.14)}
+    11%{transform:translate(-50%,-50%) scale(.97)}
+    16%{transform:translate(-50%,-50%) scale(1)}
+    82%{opacity:1;transform:translate(-50%,calc(-50% - 15px)) scale(1)}
+    100%{opacity:0;transform:translate(-50%,calc(-50% - 15px)) scale(1)}
+  }
+
+  #joy{left:calc(22px + env(safe-area-inset-left));bottom:calc(26px + env(safe-area-inset-bottom));
+    width:124px;height:124px;border-radius:50%;background:rgba(255,250,240,.2);
+    border:2px solid rgba(255,250,240,.5);pointer-events:auto;display:none;
+    box-shadow:inset 0 2px 12px rgba(60,40,20,.12)}
+  #joy i{position:absolute;left:50%;top:50%;width:54px;height:54px;margin:-27px 0 0 -27px;border-radius:50%;
+    background:rgba(255,250,240,.9);box-shadow:0 4px 14px rgba(60,40,20,.25)}
+  body.touch #joy{display:block}
+  #netBadge{top:calc(78px + env(safe-area-inset-top));left:calc(12px + env(safe-area-inset-left));
+    padding:6px 11px;border-radius:12px;font-size:11px;color:#6b5a48;letter-spacing:.3px}
+  #viewBtn{right:calc(26px + env(safe-area-inset-right));bottom:calc(198px + env(safe-area-inset-bottom));
+    width:62px;height:62px;border-radius:50%;font-size:12px;font-weight:600;color:#4a3524;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    pointer-events:auto;transition:transform .12s,background .2s}
+  #viewBtn:active{transform:scale(.9)}
+  #viewBtn.on{background:rgba(255,222,170,.95)}
+  #viewBtn small{display:block;font-size:9px;font-weight:400;color:#9a836c;margin-top:2px}
+  #autoBtn{right:calc(26px + env(safe-area-inset-right));bottom:calc(126px + env(safe-area-inset-bottom));
+    width:62px;height:62px;border-radius:50%;font-size:12px;font-weight:600;color:#4a3524;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    pointer-events:auto;transition:transform .12s,background .2s}
+  #autoBtn:active{transform:scale(.9)}
+  #autoBtn.on{background:rgba(255,222,170,.95)}
+  #autoBtn small{display:block;font-size:9px;font-weight:400;color:#9a836c;margin-top:2px}
+  #act{right:calc(26px + env(safe-area-inset-right));bottom:calc(34px + env(safe-area-inset-bottom));
+    width:74px;height:74px;border-radius:50%;font-size:13px;font-weight:600;color:#4a3524;
+    display:none;flex-direction:column;align-items:center;justify-content:center;
+    pointer-events:auto;transition:transform .12s}
+  body.touch #act{display:flex}
+  #act:active{transform:scale(.9)}
+  #act small{display:block;font-size:10px;font-weight:400;color:#9a836c;margin-top:2px}
+
+  #emoteBtn{right:calc(26px + env(safe-area-inset-right));bottom:calc(270px + env(safe-area-inset-bottom));
+    width:62px;height:62px;border-radius:50%;font-size:12px;font-weight:600;color:#4a3524;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    pointer-events:auto;transition:transform .12s,background .2s}
+  #emoteBtn:active{transform:scale(.9)}
+  #emoteBtn.on{background:rgba(255,222,170,.95)}
+  #emoteBtn small{display:block;font-size:9px;font-weight:400;color:#9a836c;margin-top:2px}
+  #emotePanel{position:fixed;inset:0;z-index:16;display:none;align-items:flex-end;justify-content:center;
+    background:rgba(30,22,30,.32);padding:20px 16px calc(26px + env(safe-area-inset-bottom))}
+  #emotePanel.show{display:flex}
+  .ecard{width:min(92vw,360px);background:rgba(255,250,242,.97);border-radius:24px;padding:15px 15px 13px;
+    box-shadow:0 14px 44px rgba(40,30,20,.3);border:1px solid rgba(255,255,255,.9)}
+  .etitle{font-size:12px;color:#7a6450;text-align:center;margin-bottom:10px;letter-spacing:.4px}
+  .egrid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px}
+  .ebtn{height:54px;border-radius:16px;background:rgba(232,150,122,.14);font-size:27px;line-height:1;
+    display:flex;align-items:center;justify-content:center;transition:transform .1s,background .15s;padding:0}
+  .ebtn:active{transform:scale(.9);background:rgba(232,150,122,.3)}
+  .ecard .close{height:40px;border-radius:13px}
+  body.touch #emoteBtn{bottom:calc(256px + env(safe-area-inset-bottom));width:58px;height:58px}
+
+  #veil{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;
+    background:linear-gradient(165deg,#f6c58a 0%,#e8967a 42%,#6d6aa6 78%,#2f3560 100%);
+    padding:20px;transition:opacity .8s}
+  #veil.hide{opacity:0;pointer-events:none}
+  .card{width:min(92vw,440px);max-height:88vh;overflow:auto;text-align:center;
+    background:rgba(255,250,242,.9);border-radius:28px;padding:30px 26px 24px;
+    box-shadow:0 20px 60px rgba(40,30,60,.28);border:1px solid rgba(255,255,255,.9)}
+  .card h1{margin:0 0 4px;font-size:30px;letter-spacing:5px;color:#4a3524;font-weight:700}
+  .card .sub{font-size:11px;color:#9a836c;letter-spacing:2px;margin-bottom:18px}
+  .card p{font-size:13px;line-height:1.9;color:#6b5a48;margin:0 0 8px}
+  .keys{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:16px 0 20px}
+  .keys span{font-size:11px;background:rgba(232,150,122,.16);border-radius:10px;padding:7px 11px;color:#7a5138}
+  .big{width:100%;height:52px;border-radius:16px;background:#c96f45;color:#fff;font-size:16px;
+    letter-spacing:3px;box-shadow:0 8px 20px rgba(201,111,69,.35);transition:transform .12s}
+  .big:active{transform:scale(.97)}
+  .egg{font-size:10px;color:#b3a290;margin-top:16px;line-height:1.7}
+  #panel{position:fixed;inset:0;z-index:15;display:none;align-items:center;justify-content:center;
+    background:rgba(30,22,30,.4);padding:20px}
+  #panel.show{display:flex}
+  #panel .card{text-align:left;padding:26px 22px}
+  #panel h2{margin:0 0 4px;font-size:20px;color:#4a3524;letter-spacing:2px}
+  #panel .sub{text-align:left;margin-bottom:16px}
+  #panel p{font-size:13px;line-height:1.85;margin:0 0 8px}
+  #panel b{color:#b35f37}
+  .close{width:100%;height:44px;border-radius:14px;background:#c96f45;color:#fff;font-size:14px;letter-spacing:1px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:16px}
+  .item{background:rgba(232,150,122,.13);border-radius:13px;padding:10px 11px;min-height:54px}
+  .item.lock{background:rgba(140,120,100,.09)}
+  .item b{display:block;font-size:13px;color:#5a4330;margin-bottom:3px}
+  .item span{font-size:10.5px;color:#9a836c;line-height:1.5;display:block}
+  .stats{display:flex;gap:10px;margin-bottom:16px}
+  .stats div{flex:1;background:rgba(232,150,122,.13);border-radius:13px;padding:10px;text-align:center}
+  .stats b{display:block;font-size:19px;color:#4a3524}
+  .stats span{font-size:10px;color:#9a836c}
+  #flash{position:fixed;inset:0;z-index:30;background:#fff;opacity:0;pointer-events:none;transition:opacity .45s}
+  #flash.on{opacity:.85;transition:opacity .05s}
+  #fatal{position:fixed;inset:0;z-index:40;display:none;align-items:center;justify-content:center;background:#1b2138;color:#fff;padding:24px;text-align:center;font-size:14px;line-height:1.8}
+
+  /* 顶部紧凑布局：小屏收起「步数」并压缩间距 */
+  @media (max-width:520px){
+    #hud{gap:7px;padding:5px 8px;max-width:calc(100vw - 172px);overflow:hidden;white-space:nowrap}
+    #hud b{font-size:13px}#hud span{font-size:8.5px}
+    #hud .sep{display:none}
+    #tools{gap:4px}
+    .tbtn{width:32px;height:32px;font-size:13.5px;border-radius:10px}
+  }
+  @media (max-width:359px){
+    #hud{gap:6px;padding:5px 8px;max-width:calc(100vw - 166px)}
+    #hud b{font-size:12.5px}
+    .opt2{display:none}
+  }
+  body.touch #netBadge{top:calc(78px + env(safe-area-inset-top))}
+  body.touch #autoBtn{bottom:calc(124px + env(safe-area-inset-bottom));width:58px;height:58px}
+  body.touch #viewBtn{bottom:calc(190px + env(safe-area-inset-bottom));width:58px;height:58px}
+  body.touch #caption{top:calc(108px + env(safe-area-inset-top));bottom:auto;max-width:84vw;font-size:13px;padding:8px 16px}
+  body.touch #hint{top:calc(178px + env(safe-area-inset-top));bottom:auto;transform:translateX(-50%)}
+  body.touch #hint.show{transform:translateX(-50%)}
+  body.touch #toast{top:calc(228px + env(safe-area-inset-top))}
+  @media (orientation:landscape) and (max-height:500px){
+    body.touch #netBadge{top:calc(78px + env(safe-area-inset-top))}
+    body.touch #caption{top:auto;bottom:calc(16px + env(safe-area-inset-bottom))}
+    body.touch #hint{top:auto;bottom:calc(82px + env(safe-area-inset-bottom));transform:translateX(-50%)}
+    body.touch #hint.show{transform:translateX(-50%)}
+    body.touch #toast{top:calc(78px + env(safe-area-inset-top))}
+  }
+  @media (max-width:520px){
+    body.touch #netBadge{top:calc(64px + env(safe-area-inset-top))}
+  }
+  #ver{position:fixed;left:calc(11px + env(safe-area-inset-left));bottom:calc(5px + env(safe-area-inset-bottom));
+    font:10px/1 ui-monospace,Menlo,Consolas,monospace;letter-spacing:.4px;
+    color:rgba(255,250,236,.82);text-shadow:0 1px 2px rgba(20,30,20,.6);
+    pointer-events:none;user-select:none;z-index:6}
+  body.touch #ver{font-size:9.5px;bottom:calc(3px + env(safe-area-inset-bottom))}
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="ver">v2.0.5</div>
+
+<div class="ui glass" id="hud">
+  <div><b id="sDist">0 m</b><span>里程</span></div>
+  <div class="sep"></div>
+  <div class="opt2"><b id="sSteps">0</b><span>步数</span></div>
+  <div class="sep opt2"></div>
+  <div><b id="sTime" style="font-size:14px">傍晚</b><span>时刻</span></div>
+  <div class="sep opt"></div>
+  <div class="opt"><b id="sFind">0 / 8</b><span>小发现</span></div>
+</div>
+
+<div class="ui" id="tools">
+  <button class="tbtn glass" id="bPause" title="暂停 / 继续时间（T）">⏸</button>
+  <button class="tbtn glass" id="bSnap" title="保存一张照片（P）">▣</button>
+  <button class="tbtn glass" id="bSound" title="声音 / 音乐（M）">♪</button>
+  <button class="tbtn glass" id="bHelp" title="怎么玩">?</button>
+</div>
+
+<div class="ui" id="caption"></div>
+<div class="ui" id="hint"><em>E</em><span id="hintText">坐一会儿</span></div>
+<div class="ui" id="toast"></div>
+<div id="myEmote"></div>
+<div class="ui" id="joy"><i></i></div>
+<button class="ui glass" id="viewBtn">视角<small>第一人称</small></button>
+<button class="ui glass" id="autoBtn">自动走<small>F</small></button>
+<button class="ui glass" id="emoteBtn">表情<small>G</small></button>
+<button class="ui glass" id="act">坐一会儿<small>互动</small></button>
+<div id="emotePanel">
+  <div class="ecard">
+    <div class="etitle">发个表情给一起散步的人</div>
+    <div class="egrid" id="emoteGrid"></div>
+    <button class="close" id="emoteClose">收起</button>
+  </div>
+</div>
+<div class="ui glass" id="netBadge">单机散步</div>
+<div id="flash"></div>
+<div id="fatal"></div>
+
+<div id="veil">
+  <div class="card">
+    <h1>走到日落</h1>
+    <div class="sub">SUNSET WALK · THREE.JS REMAKE · 第一人称散步</div>
+    <div class="egg" style="margin:-10px 0 12px;letter-spacing:.5px">Three.js 重制版 <span id="veilVer">v2.0.5</span></div>
+    <p>一条林间小路，一直通到太阳落下去的地方。</p>
+    <p>没有任务，没有终点，天会自己慢慢黑下来。<br>走累了，就找张长椅坐一会儿。</p>
+    <div class="keys">
+      <span>电脑：W/S 前后，A/D 平移</span><span>拖动画面上下左右看</span>
+      <span>手机：左下摇杆（前后走 · 左右平移）</span><span>拖动画面上下左右看</span>
+      <span>E / 空格：坐下</span><span>F：自动走</span>
+      <span>T：暂停时间</span><span>P：存一张照片</span>
+    </div>
+    <button class="big" id="bStart">出发</button>
+    <div class="egg">画面全部由 Three.js 实时渲染：山、水、树、车辙和光都是立起来的<br>同一个世界 · 同一条路 · 同一场日落</div>
+  </div>
+</div>
+
+<div id="panel"><div class="card" id="panelCard"></div></div>
+
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.min.js" } }
+</script>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
