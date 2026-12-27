@@ -410,6 +410,19 @@ export function sunElev(clock) {
   const w = clock > 0.67 ? (clock - 0.67) / 0.33 : (clock + 1 - 0.67) / 0.33;
   return -Math.sin(Math.PI * w);
 }
+/** 太阳方位角（东升西落）：
+ *  玩家沿 +z 朝西走（日落方向 = SUN_AZ，前方偏左）；日出在正后方偏右（SUN_AZ + π），
+ *  白天方位角从东匀速转到西（经过南侧 +x 上空），日落后继续转到地平线下回到东侧，
+ *  整天 360° 连续，跨 0 点不会瞬移。返回弧度；用 (sin az, cos az) 得水平方向。 */
+export function sunAz(clock) {
+  clock = ((clock % 1) + 1) % 1;
+  if (clock >= 0.01 && clock <= 0.67) {
+    const p = (clock - 0.01) / 0.66;              // 0 日出 → 1 日落
+    return SUN_AZ + Math.PI * (1 - p);
+  }
+  const pn = clock > 0.67 ? (clock - 0.67) / 0.34 : (clock + 1 - 0.67) / 0.34;   // 0 日落 → 1 次日日出
+  return SUN_AZ - Math.PI * pn;
+}
 
 /* ------------------------------ 文案 ------------------------------ */
 export const LINES = [

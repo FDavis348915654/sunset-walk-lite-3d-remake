@@ -1,10 +1,10 @@
 /* ============================================================================
  * sky.js — 天空穹顶 / 太阳 / 月亮 / 星星 / 云 / 远山 / 飞鸟 / 全局光照
- * 配色完全沿用原版 SKY_K 关键帧与 drawSun 的 e 公式，只是从 2D 画布换成 3D 天体。
+ * 配色完全沿用原版 SKY_K 关键帧与 drawSun 的 e 公式（太阳改成东升西落、方位角 sunAz），只是从 2D 画布换成 3D 天体。
  * ========================================================================== */
 import * as THREE from "three";
 import {
-  TAU, clamp, lerp, mix, shade, sunElev, SUN_AZ, MOON_AZ,
+  TAU, clamp, lerp, mix, shade, sunElev, sunAz, MOON_AZ,
   skyAt, fogCol, lampLevel, mulberry
 } from "./world.js";
 
@@ -281,7 +281,9 @@ export class SkySystem {
     const e = sunElev(clock);
     const el = e * 0.42;
     const cel = Math.cos(el), sel = Math.sin(el);
-    const sdir = this.sunDir.set(Math.sin(SUN_AZ) * cel, sel, Math.cos(SUN_AZ) * cel);
+    // 东升西落：方位角随时刻从东（后方）经南侧转到西（前方 SUN_AZ），不再是固定方位升降
+    const az = sunAz(clock);
+    const sdir = this.sunDir.set(Math.sin(az) * cel, sel, Math.cos(az) * cel);
     const vis = e > 0 ? 1 : clamp((e + 0.5) / 0.5, 0, 1);
     const warm = clamp((1 - e) * 0.8, 0, 1);
     const sunCol = mix([255, 246, 206], [255, 104, 52], warm);

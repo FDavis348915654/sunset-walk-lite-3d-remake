@@ -11,7 +11,7 @@ import { createAudio } from "./audio.js";
 import { createNet, EMOTES } from "./net.js";
 
 const $ = (id) => document.getElementById(id);
-const VER = "v2.0.5";
+const VER = "v2.0.6";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
