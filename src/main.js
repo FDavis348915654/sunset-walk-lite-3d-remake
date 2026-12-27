@@ -9,9 +9,10 @@ import { Vegetation, WIND } from "./vegetation.js";
 import { buildAvatar, poseAvatar, PeerViews, AmbientLife } from "./actors.js";
 import { createAudio } from "./audio.js";
 import { createNet, EMOTES } from "./net.js";
+import { PostFX } from "./post.js";
 
 const $ = (id) => document.getElementById(id);
-const VER = "v2.1.1";
+const VER = "v2.4.0";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -32,6 +33,9 @@ renderer.shadowMap.type = TOUCH ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
 
 const quality = { touch: TOUCH, dpr: 1, shadowSize: TOUCH ? 1024 : 2048 };
 let vw = innerWidth, vh = innerHeight;
+let resScale = 1;   // 自适应分辨率系数（帧时间持续偏高时自动降内部分辨率，最低 0.70）
+/* 后期通道（HDR 缓冲 → 泛光 + 太阳光柱 + 色调映射 + 调色）；WebGL2 下 HalfFloat 缓冲，不支持时回退 RGBA8 */
+const post = new PostFX(renderer, TOUCH);
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.Fog(0xffffff, 130, 1180);
@@ -42,9 +46,10 @@ const topCam = new THREE.PerspectiveCamera(36, vw / vh, 4, 9000);
 
 function resize() {
   vw = innerWidth; vh = innerHeight;
-  quality.dpr = Math.min(window.devicePixelRatio || 1, TOUCH ? 1.5 : 2);
+  quality.dpr = Math.min(window.devicePixelRatio || 1, TOUCH ? 1.5 : 2) * resScale;
   renderer.setPixelRatio(quality.dpr);
   renderer.setSize(vw, vh, false);
+  post.setSize(vw, vh);
   const ar = vw / vh;
   // 与原版一致的 FOV：竖屏保持宽广水平视角；横屏/桌面保证纵向至少约 63°
   const hfovWide = 2 * Math.atan(Math.tan(0.55) * ar);
@@ -583,6 +588,9 @@ function applyCamera(dt) {
   }
 }
 
+const clip01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+const _sunW = new THREE.Vector3(), _sunUV = new THREE.Vector2(), _sunColLin = new THREE.Color(), _camFwd = new THREE.Vector3();
+
 function render(dt) {
   curSky = W.skyAt(clock);
   applyCamera(dt);
@@ -615,19 +623,53 @@ function render(dt) {
     poseAvatar(ownAvatar, walkAmt, bobPhase, sitV, anim);   // 与行走同频（去掉原来 ×3.2 的急促步频）
   }
 
-  renderer.render(scene, activeCam);
+  /* 光影后期参数：太阳屏幕位置 + 朝向 + 曝光（夜里略提，保住暗部可读） */
+  _sunW.copy(activeCam.position).addScaledVector(skyInfo.sunDir, 1500);
+  _sunW.project(activeCam);
+  const sunUVx = _sunW.x * 0.5 + 0.5, sunUVy = _sunW.y * 0.5 + 0.5;
+  activeCam.getWorldDirection(_camFwd);
+  const facing = _camFwd.dot(skyInfo.sunDir);
+  const sunEdge = clip01(1 - (Math.max(Math.abs(_sunW.x), Math.abs(_sunW.y)) - 1.05) / 0.35);
+  const sunVisP = clip01((skyInfo.e + 0.03) / 0.06) * clip01(facing * 3) * sunEdge * 0.95;
+  const nightF = clip01(-skyInfo.e * 2.0);
+  _sunColLin.setRGB(
+    clip01(skyInfo.sunCol[0] / 255), clip01(skyInfo.sunCol[1] / 255), clip01(skyInfo.sunCol[2] / 255), THREE.SRGBColorSpace);
+  _sunUV.set(sunUVx, sunUVy);
+  post.render(scene, activeCam, {
+    time: anim, sunUV: _sunUV, sunVis: sunVisP, sunCol: _sunColLin,
+    exposure: 1.08 + 0.60 * nightF, night: nightF
+  });
   if (snapReq) { snapReq = false; snapNow(); }
 }
 
 /* ------------------------------ 主循环 ------------------------------ */
 let last = performance.now();
+let emaMs = 16, framesSinceAdapt = 0;
+const frameMs = { upd: 0, rnd: 0, js: 0, maxJs: 0 };
+function adaptQuality(ms) {
+  emaMs += (ms - emaMs) * 0.05;
+  if (++framesSinceAdapt < 150) return;
+  if (emaMs > 26 && resScale > 0.70) { resScale = Math.max(0.70, resScale - 0.12); framesSinceAdapt = 0; resize(); }
+  else if (emaMs < 15.0 && resScale < 1) { resScale = Math.min(1, resScale + 0.08); framesSinceAdapt = 0; resize(); }
+  else framesSinceAdapt = 90;
+}
 function loop(now) {
   requestAnimationFrame(loop);
-  let dt = (now - last) / 1000; last = now;
+  const rawMs = now - last;
+  let dt = rawMs / 1000; last = now;
   if (!(dt > 0)) dt = 0.016;
   if (dt > 0.05) dt = 0.05;
+  if (started && rawMs > 0 && rawMs < 200) adaptQuality(rawMs);
+  const t0 = performance.now();
   update(dt);
+  const t1 = performance.now();
   render(dt);
+  const t2 = performance.now();
+  // JS 主线程耗时（update + render 调用本身；GPU 异步完成不计入）
+  frameMs.upd += (t1 - t0 - frameMs.upd) * 0.05;
+  frameMs.rnd += (t2 - t1 - frameMs.rnd) * 0.05;
+  frameMs.js += (t2 - t0 - frameMs.js) * 0.05;
+  if (t2 - t0 > frameMs.maxJs) frameMs.maxJs = t2 - t0;
 }
 addEventListener("pagehide", () => { if (started) save(); });
 resize();
@@ -671,12 +713,26 @@ window.__walk = {
   },
   stand() { standUp(); },
   info() {
-    const i = renderer.info;
+    const i = renderer.info, st = post.stats || { calls: i.render.calls, tris: i.render.triangles, points: i.render.points };
     return {
-      calls: i.render.calls, tris: i.render.triangles, points: i.render.points,
+      calls: st.calls, tris: st.tris, points: st.points,
       geometries: i.memory.geometries, textures: i.memory.textures,
-      chunks: veg.stats.chunks, fog: [scene.fog.near, scene.fog.far]
+      chunks: veg.stats.chunks, fog: [scene.fog.near, scene.fog.far],
+      dpr: +quality.dpr.toFixed(2), res: +resScale.toFixed(2), post: true, hdr: post.hdr, lod: veg.stats.lod || null,
+      ms: { upd: +frameMs.upd.toFixed(2), rnd: +frameMs.rnd.toFixed(2), js: +frameMs.js.toFixed(2), maxJs: +frameMs.maxJs.toFixed(1) }
     };
+  },
+  post,
+  get activeCam() { return activeCam; },
+  resetPerf() { frameMs.maxJs = 0; },
+  /** 同步压测：连续渲染 n 帧并 gl.finish()，返回平均每帧毫秒（绕过 rAF 节流，含 GPU 等待） */
+  bench(n = 30) {
+    const gl = renderer.getContext();
+    update(0.016); render(0.016); gl.finish();
+    const t0 = performance.now();
+    for (let i = 0; i < n; i++) { update(0.016); render(0.016); gl.finish(); }
+    const ms = (performance.now() - t0) / n;
+    return +ms.toFixed(2);
   },
   pick(nx, ny) {
     ndc.x = nx; ndc.y = ny;

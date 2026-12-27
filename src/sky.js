@@ -5,7 +5,7 @@
 import * as THREE from "three";
 import {
   TAU, clamp, lerp, mix, shade, sunElev, sunAz, MOON_AZ,
-  skyAt, fogCol, lampLevel, mulberry
+  skyAt, fogCol, lampLevel, mulberry, ATM
 } from "./world.js";
 
 /** 把 sRGB 0..255 数组直接写进一个 THREE.Color（自动转线性工作空间） */
@@ -53,25 +53,70 @@ function birdsTex() {
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
 
+/** 太阳光芒：自中心向外的放射细束（低太阳时叠在光晕上） */
+function raysTex() {
+  const s = 256, c = document.createElement("canvas"); c.width = c.height = s;
+  const g = c.getContext("2d"), cx = s / 2, cy = s / 2, r = mulberry(913);
+  g.globalCompositeOperation = "lighter";
+  for (let i = 0; i < 28; i++) {
+    const a = (i / 28) * TAU + (r() - 0.5) * 0.12;
+    const len = s * (0.30 + r() * 0.20), w = 0.018 + r() * 0.030, al = 0.30 + r() * 0.55;
+    const grd = g.createLinearGradient(cx, cy, cx + Math.cos(a) * len, cy + Math.sin(a) * len);
+    grd.addColorStop(0, `rgba(255,255,255,${al})`);
+    grd.addColorStop(1, "rgba(255,255,255,0)");
+    g.fillStyle = grd;
+    g.beginPath();
+    g.moveTo(cx + Math.cos(a - w) * len, cy + Math.sin(a - w) * len);
+    g.lineTo(cx, cy);
+    g.lineTo(cx + Math.cos(a + w) * len, cy + Math.sin(a + w) * len);
+    g.closePath(); g.fill();
+  }
+  const rg = g.createRadialGradient(cx, cy, 0, cx, cy, s * 0.2);
+  rg.addColorStop(0, "rgba(255,255,255,.65)"); rg.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = rg; g.fillRect(0, 0, s, s);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+/** 横向长条辉光（日落/日出时贴在太阳高度的镜头 flare 条） */
+function streakTex() {
+  const w = 512, h = 64, c = document.createElement("canvas"); c.width = w; c.height = h;
+  const g = c.getContext("2d");
+  const gx = g.createLinearGradient(0, 0, w, 0);
+  gx.addColorStop(0, "rgba(255,255,255,0)"); gx.addColorStop(0.34, "rgba(255,255,255,.34)");
+  gx.addColorStop(0.5, "rgba(255,255,255,.95)"); gx.addColorStop(0.66, "rgba(255,255,255,.34)"); gx.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = gx; g.fillRect(0, 0, w, h);
+  const gy = g.createLinearGradient(0, 0, 0, h);
+  gy.addColorStop(0, "rgba(0,0,0,0)"); gy.addColorStop(0.5, "rgba(0,0,0,1)"); gy.addColorStop(1, "rgba(0,0,0,0)");
+  g.globalCompositeOperation = "destination-in"; g.fillStyle = gy; g.fillRect(0, 0, w, h);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+
 /* ------------------------------ 远山脊线 ------------------------------ */
 const FOCAL_REF = 560;
-function buildRidge(radius, baseAngle, ampAngle, freq, seed, segments) {
+function buildRidge(radius, baseAngle, ampAngle, cycles, seed, segments) {
   const pos = new Float32Array((segments + 1) * 2 * 3);
   const col = new Float32Array((segments + 1) * 2 * 3);
   const idx = [];
   for (let i = 0; i <= segments; i++) {
-    const az = (i / segments) * TAU;
-    const k = az * FOCAL_REF * freq + seed;
-    const p = Math.sin(k) + 0.5 * Math.sin(k * 2.3 + 1.7) + 0.25 * Math.sin(k * 4.7);
-    const ang = baseAngle + ampAngle * p;
+    const az = (i / segments) * TAU, a = az / TAU;
+    // ★ 所有谐波必须是整圈（a=0 与 a=1）的整数倍周期，否则方位角 0 处首尾接不上，
+    //   正前方（+z 道路尽头）会出现一道垂直断崖——之前“远处像一堵堵方块墙”就是它。
+    const p = 0.62 * Math.sin(TAU * cycles * a + seed)
+            + 0.30 * Math.sin(TAU * cycles * 2 * a + seed * 1.7)
+            + 0.14 * Math.sin(TAU * cycles * 3 * a + seed * 2.9)
+            + 0.55 * Math.sin(TAU * 3 * a + seed * 0.7)
+            + 0.28 * Math.sin(TAU * 5 * a + seed * 1.3)
+            // 山脊上的两段高频细齿（仍是整圈整数周期）：远看像覆在林线/树梢上的起伏，不再是一条光滑的沙丘线
+            + 0.13 * Math.sin(TAU * (cycles * 4 + 5) * a + seed * 4.1)
+            + 0.08 * Math.sin(TAU * (cycles * 9 + 1) * a + seed * 5.3);
+    const ang = baseAngle + ampAngle * (p / 2.1);
     const top = radius * Math.tan(ang);
     const x = Math.sin(az) * radius, z = Math.cos(az) * radius;
     const o = i * 6;
     pos[o] = x; pos[o + 1] = top; pos[o + 2] = z;
     pos[o + 3] = x; pos[o + 4] = -radius * 0.22; pos[o + 5] = z;
-    // 山脊自上而下由亮到暗：顶点色跟材质色相乘，做出空气透视的层次
-    col[o] = 1; col[o + 1] = 1; col[o + 2] = 1;
-    col[o + 3] = 0.72; col[o + 4] = 0.70; col[o + 5] = 0.68;
+    // 空气透视：山脊顶部略暗偏冷像剪影，越往山脚越亮偏暖、融进地平线的雾光里
+    col[o] = 0.86; col[o + 1] = 0.89; col[o + 2] = 0.95;
+    col[o + 3] = 1.16; col[o + 4] = 1.09; col[o + 5] = 0.98;
     if (i < segments) {
       const a = i * 2, b = a + 1, c2 = a + 2, d = a + 3;
       idx.push(a, b, c2, b, d, c2);
@@ -167,7 +212,8 @@ export class SkySystem {
           col = mix(col, uFog, smoothstep(0.05, -0.04, h));
           // 轻微抖动抑制渐变色带
           col += (hash21(gl_FragCoord.xy) - 0.5) * 0.012;
-          gl_FragColor = vec4(col, 1.0);
+          // 输出线性光（v2.3.0 起场景渲染到线性 HDR 缓冲，由 post 统一 tone map + sRGB）
+          gl_FragColor = vec4(pow(max(col, 0.0), vec3(2.2)), 1.0);
         }`
     });
     this.dome = new THREE.Mesh(new THREE.SphereGeometry(5200, 32, 16), this.domeMat);
@@ -203,7 +249,7 @@ export class SkySystem {
           void main(){
             float d = length(gl_PointCoord - 0.5);
             float a = smoothstep(0.5, 0.08, d) * vA;
-            gl_FragColor = vec4(1.0, 0.97, 0.88, a);
+            gl_FragColor = vec4(pow(vec3(1.0, 0.97, 0.88), vec3(2.2)), a);
           }`
       });
       this.stars = new THREE.Points(geo, this.starMat);
@@ -223,7 +269,15 @@ export class SkySystem {
     this.sunDisc.scale.setScalar(this.sunDiscSize);
     this.sunGlow.scale.setScalar(this.sunDiscSize * 2.9);
     this.sunGlow.renderOrder = 2;
-    this.sunGroup.add(this.sunGlow, this.sunDisc);
+    const raysMat = new THREE.SpriteMaterial({ map: raysTex(), transparent: true, depthWrite: false, fog: false, blending: THREE.AdditiveBlending, opacity: 0 });
+    this.sunRays = new THREE.Sprite(raysMat);
+    this.sunRays.scale.setScalar(this.sunDiscSize * 8.5);
+    this.sunRays.renderOrder = 1;
+    const streakMat = new THREE.SpriteMaterial({ map: streakTex(), transparent: true, depthWrite: false, fog: false, blending: THREE.AdditiveBlending, opacity: 0 });
+    this.sunStreak = new THREE.Sprite(streakMat);
+    this.sunStreak.scale.set(this.sunDiscSize * 26, this.sunDiscSize * 2.8, 1);
+    this.sunStreak.renderOrder = 1;
+    this.sunGroup.add(this.sunRays, this.sunStreak, this.sunGlow, this.sunDisc);
     scene.add(this.sunGroup);
 
     /* —— 月亮 —— */
@@ -235,8 +289,8 @@ export class SkySystem {
     /* —— 远山两层 —— */
     this.farRidgeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true, fog: false, side: THREE.DoubleSide });
     this.nearRidgeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true, fog: false, side: THREE.DoubleSide });
-    this.farRidge = new THREE.Mesh(buildRidge(3200, 0.104, 0.036, 0.0055, 1.2, 220), this.farRidgeMat);
-    this.nearRidge = new THREE.Mesh(buildRidge(2700, 0.06, 0.03, 0.0085, 4.4, 220), this.nearRidgeMat);
+    this.farRidge = new THREE.Mesh(buildRidge(3200, 0.104, 0.050, 14, 1.2, 760), this.farRidgeMat);
+    this.nearRidge = new THREE.Mesh(buildRidge(2700, 0.060, 0.044, 10, 4.4, 760), this.nearRidgeMat);
     this.farRidge.renderOrder = -50; this.nearRidge.renderOrder = -40;
     scene.add(this.farRidge, this.nearRidge);
 
@@ -266,8 +320,9 @@ export class SkySystem {
     this.sunLight.castShadow = true;
     const sh = this.sunLight.shadow;
     sh.mapSize.set(quality.shadowSize, quality.shadowSize);
-    sh.camera.left = -460; sh.camera.right = 460; sh.camera.top = 460; sh.camera.bottom = -460;
-    sh.camera.near = 20; sh.camera.far = 1900;
+    // 阴影范围收紧到 ±360（=103 px/单位 → 2048 贴图下近处树影更清晰；更远的区块已有雾、且不进入阴影相机）
+    sh.camera.left = -360; sh.camera.right = 360; sh.camera.top = 360; sh.camera.bottom = -360;
+    sh.camera.near = 20; sh.camera.far = 1500;
     sh.bias = -0.0006; sh.normalBias = 1.6; sh.intensity = 0.58;
     scene.add(this.sunLight); scene.add(this.sunLight.target);
     this.moonLight = new THREE.DirectionalLight(0x93a8e8, 0);
@@ -324,6 +379,9 @@ export class SkySystem {
     u.uCloudLit.value.copy(rawRGB(cl));
     u.uCloudDark.value.copy(rawRGB(cd));
     u.uCloudAlpha.value = (0.86 - sky.night * 0.45) * (0.88 + 0.12 * clamp(e * 1.3, 0, 1));
+    // 云影：白天有云时地面/树冠上有缓慢漂移的柔和暗斑，入夜归零
+    ATM.uCloudT.value = time;
+    ATM.uCloudSh.value = clamp((e - 0.02) * 3.0, 0, 1) * 0.34 * (0.62 + 0.5 * u.uCloudCover.value);
     this.dome.position.copy(camPos);
 
     /* 星星 / 月亮 */
@@ -348,12 +406,23 @@ export class SkySystem {
     this.sunGlow.material.color.copy(setCol(this._c, sunCol));
     this.sunGlow.material.opacity = clamp(ga, 0, 0.72) * clamp((e + 0.34) / 0.22, 0, 1);
     this.sunGlow.visible = this.sunGlow.material.opacity > 0.008;
+    // 低太阳（日出/日落）时的光芒放射与横向辉光；太阳越高越收
+    const lowSun = clamp(1 - e * 1.55, 0, 1) * clamp((e + 0.10) / 0.12, 0, 1) * vis;
+    const flares = this.sunRays.material;
+    flares.color.copy(setCol(this._c, mix(sunCol, [255, 206, 146], 0.35)));
+    flares.opacity = clamp(0.40 * lowSun + 0.07 * vis * clamp(e * 1.2, 0, 1), 0, 0.55);
+    flares.rotation = time * 0.020;
+    this.sunRays.visible = flares.opacity > 0.01;
+    const strk = this.sunStreak.material;
+    strk.color.copy(setCol(this._c, mix(sunCol, [255, 190, 130], 0.25)));
+    strk.opacity = clamp(0.52 * lowSun, 0, 0.62);
+    this.sunStreak.visible = strk.opacity > 0.01;
 
     /* 远山 */
     this.farRidge.position.set(camPos.x, camPos.y - 62, camPos.z);
     this.nearRidge.position.set(camPos.x, camPos.y - 62, camPos.z);
-    setCol(this.farRidgeMat.color, mix(sky.mid, sky.hor, 0.62), 0.96);
-    setCol(this.nearRidgeMat.color, mix(shade([58, 74, 86], sky.amb), sky.hor, 0.42), 0.98);
+    setCol(this.farRidgeMat.color, mix(sky.mid, sky.hor, 0.74), 0.99);
+    setCol(this.nearRidgeMat.color, mix(shade([58, 74, 86], sky.amb), sky.hor, 0.68), 0.99);
 
     /* 飞鸟 */
     const birdOp = sky.night >= 0.72 ? 0 : 0.5 * (1 - sky.night * 0.5);

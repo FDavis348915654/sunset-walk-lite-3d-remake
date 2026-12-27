@@ -490,7 +490,7 @@ export class AmbientLife {
             float core = smoothstep(0.16, 0.03, d);
             float halo = smoothstep(0.5, 0.08, d) * 0.36;
             float a = (core + halo) * vA;
-            gl_FragColor = vec4(1.0, 0.93, 0.55, a);
+            gl_FragColor = vec4(pow(vec3(1.0, 0.93, 0.55), vec3(2.2)), a);
           }`
       });
       this.fireflies = new THREE.Points(geo, this.fireflyMat);
@@ -531,7 +531,7 @@ export class AmbientLife {
           void main(){
             float d = length(gl_PointCoord - 0.5);
             float a = smoothstep(0.5, 0.05, d) * vA * uOpacity;
-            gl_FragColor = vec4(uWarm, a);
+            gl_FragColor = vec4(pow(max(uWarm, 0.0), vec3(2.2)), a);
           }`
       });
       this.motes = new THREE.Points(geo, this.moteMat);

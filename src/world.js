@@ -47,8 +47,18 @@ export function riverHalf(z) {
 }
 export function riverX(z) { return pathX(z) + 520 + 120 * Math.sin(z * 0.0016 + 0.9) + 40 * Math.sin(z * 0.0047 + 2.3); }
 export function creekX(z) { return pathX(z) - 270 + 95 * Math.sin(z * 0.0031 + 1.4) + 30 * Math.sin(z * 0.0083 + 0.2); }
-/** 小溪水面：沿 +z 单调下降 */
-export function creekSurf(z) { return 64 - z * 0.034 - 3.5 * Math.sin(z * 0.0042 + 0.8); }
+/** 路面基准高度 hxs(pathX(z))（和 groundH 里 hxs(px) 同一式子） */
+function roadBaseH(z) {
+  const px = pathX(z);
+  const bz = 66 * Math.sin(z * 0.0013 + 0.6) + 26 * Math.sin(z * 0.0022 + 2.1);
+  return bz + 16 * Math.sin(px * 0.0019 + z * 0.0009 + 0.9) + 6 * Math.sin(z * 0.0042 + px * 0.0031 + 1.3);
+}
+/** 小溪水面：沿 +z 仍缓缓下降（0.0009/单位，微微一斜），但整体跟着路面高度走（比路面低 15~17+）。
+ *  ★ 旧公式 64 - 0.034z 在 z=28000 处比路面低 800+，路肩到溪谷之间被拉成一道近乎垂直的绿色断崖，
+ *    树影会被放大后“立”在崖壁上。v2.3.0 起溪谷只是路边一道浅谷（相对路面深 ~20），不再随 z 无限深。 */
+export function creekSurf(z) {
+  return roadBaseH(z) - 15 - z * 0.0009 - 2.0 * Math.sin(z * 0.0042 + 0.8);
+}
 
 export function hillsH(x, z) {
   return 66 * Math.sin(z * 0.0013 + 0.6) + 26 * Math.sin(z * 0.0022 + 2.1) +
@@ -83,7 +93,7 @@ export function groundH(x, z) {
     if (ad < 300) {
       const reach = x >= cx ? Math.max(64, Math.min(300, px - cx - HALF - 2)) : 300;
       if (ad < reach) {
-        const surf = 64 - z * 0.034 - 3.5 * Math.sin(z * 0.0042 + 0.8), t = ad / CREEK_HALF;
+        const surf = creekSurf(z), t = ad / CREEK_HALF;
         const v = t < 1 ? surf - 6 * (1 - t * t) : surf + (ad - CREEK_HALF) * 0.38;
         const st = Math.min(42, reach * 0.45);
         const k = clamp((ad - st) / (reach - st), 0, 1), e = k * k * (3 - 2 * k);
@@ -91,13 +101,20 @@ export function groundH(x, z) {
       }
     }
   }
-  // 路面横向找平：路面与右肩削平到道路中心高度；左肩只平到路缘外一点，保留靠溪的谷岸
+  // 路面横向找平：路面与右肩削平到道路中心高度；左肩（溪侧）保留谷岸，但过渡带按谷深加宽成缓坡
   {
     const off = x - px, a = off < 0 ? -off : off;
-    const flat = off < 0 ? HALF + 4 : HALF + 68, blend = off < 0 ? 22 : 30;
+    const hRoad = hxs(px);
+    let flat, blend;
+    if (off < 0) {
+      flat = HALF + 4;
+      // 谷底比路面深多少，就留多宽的过渡带（保证路肩→谷底坡度不超过 ~35°，不会切出垂直断崖）
+      const depth = Math.max(0, hRoad - (creekSurf(z) - 6));
+      blend = clamp(22 + depth * 1.15, 22, 320);
+    } else { flat = HALF + 68; blend = 30; }
     if (a < flat + blend) {
       const t = clamp((a - flat) / blend, 0, 1), k = t * t * (3 - 2 * t);
-      h = lerp(hxs(px), h, k);
+      h = lerp(hRoad, h, k);
     }
   }
   return h;
@@ -138,13 +155,38 @@ export const PICKS = [
   { n: "蒲公英", d: "轻轻一吹就散成了小伞。", ic: "✽", c: "#f0e6b0" }
 ];
 
+/* 路灯选址：灯杆脚下与四周必须平缓，不能立在断崖/陡坡边缘（v2.3.0 修复“路灯长在山崖上”）
+   检查 9 个采样点（沿路 ±18、路外 22/40、另一侧 18、杆位 0）与杆位的最大高差 + 路外 34 处的落差。 */
+function lampSpotOk(x, z, side) {
+  const h0 = groundH(x, z);
+  let mn = h0, mx = h0;
+  for (const [dx, dz] of [[0, -18], [0, 18], [-14, 0], [14, 0], [0, -36], [0, 36], [side * 22, 0], [side * 40, 0], [-side * 18, 0]]) {
+    const hh = groundH(x + dx, z + dz);
+    if (hh < mn) mn = hh;
+    if (hh > mx) mx = hh;
+  }
+  if (h0 - mn > 5.5 || mx - h0 > 6.5) return false;
+  const outH = groundH(x + side * 34, z);
+  if (h0 - outH > 8) return false;
+  return true;
+}
+
 /* ------------------------------ 道路物件 ------------------------------ */
 export function roadObjsFor(cz) {
   // 按 z 区块决定路灯 / 长椅 / 路牌 / 小发现（与 2D 区块无关，x 归属交给调用方）
   const out = [], rnd = mulberry(cz * 7919 + 1013);
   if (((cz % 6) + 6) % 6 === 0) {
-    const z = cz * CH + CH * 0.5, side = (Math.floor(cz / 6) % 2 === 0) ? -1 : 1;
-    out.push({ t: "lamp", x: pathX(z) + side * 105, z, side, seed: 0 });
+    const z = cz * CH + CH * 0.5, side0 = (Math.floor(cz / 6) % 2 === 0) ? -1 : 1;
+    // 先在原定一侧从路肩外侧往内找平处（105 → 92 → 80），不行再换另一侧；两边都陡就不放这盏（宁缺毋滥）
+    let spot = null;
+    for (const sd of [side0, -side0]) {
+      for (const off of [105, 92, 80]) {
+        const x = pathX(z) + sd * off;
+        if (lampSpotOk(x, z, sd)) { spot = { x, z, side: sd }; break; }
+      }
+      if (spot) break;
+    }
+    if (spot) out.push({ t: "lamp", x: spot.x, z: spot.z, side: spot.side, seed: 0 });
   }
   if (((cz % 10) + 10) % 10 === 5) {
     // 长椅只摆在平缓处：四角高差 ≤ 1.7 才放，宁可少一把也不摆歪
@@ -448,3 +490,31 @@ export function css(c, a) {
   if (a === undefined) return "rgb(" + r + "," + g + "," + b + ")";
   return "rgba(" + r + "," + g + "," + b + "," + a + ")";
 }
+
+/* ============================================================================
+ * 全局大气 / 云影（v2.2.0）
+ * sky.update 每帧写 ATM；地形 / 植被 / 道具的 Lambert 着色器共享同一份 GLSL，
+ * 让大片柔和的云影按世界坐标缓慢漂过地面与树冠，统一整体光色。
+ * ========================================================================== */
+export const ATM = { uCloudT: { value: 0 }, uCloudSh: { value: 0 } };
+/** 顶点：把世界坐标写入 vShW（兼容 InstancedMesh 与普通 Mesh） */
+export const GLSL_SHADE_VERT = `
+  #ifdef USE_INSTANCING
+    vec4 _shp = instanceMatrix * vec4(transformed, 1.0);
+  #else
+    vec4 _shp = vec4(transformed, 1.0);
+  #endif
+  vShW = (modelMatrix * _shp).xyz;
+`;
+/** 片元：三向正弦调制的云影斑块（依赖 vShW / uCloudT / uCloudSh） */
+export const GLSL_CLOUD = `
+  {
+    float _cc1 = sin(vShW.x * 0.0215 + sin(vShW.z * 0.0170) * 1.65 + uCloudT * 0.055);
+    float _cc2 = sin(vShW.z * 0.0245 + sin(vShW.x * 0.0190) * 1.50 + 1.3 - uCloudT * 0.040);
+    float _cc3 = sin((vShW.x + vShW.z) * 0.0131 + 0.7 + uCloudT * 0.030);
+    float _cv = _cc1 * _cc2 * 0.58 + _cc2 * _cc3 * 0.27 + _cc1 * _cc3 * 0.15;
+    float _csh = smoothstep(0.20, 0.78, _cv) * uCloudSh;
+    diffuseColor.rgb *= 1.0 - _csh;
+    diffuseColor.rgb += vec3(-0.004, 0.000, 0.010) * _csh;
+  }
+`;

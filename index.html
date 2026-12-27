@@ -12,9 +12,6 @@
     font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
     color:#3b3128;user-select:none;-webkit-user-select:none;touch-action:none;overscroll-behavior:none}
   #scene{display:block;width:100%;height:100%;touch-action:none;outline:none}
-  /* 很淡的暗角，把画面边缘收一收（不影响操作） */
-  #vignette{position:fixed;inset:0;z-index:2;pointer-events:none;
-    background:radial-gradient(ellipse at 50% 46%, rgba(18,14,32,0) 52%, rgba(18,14,32,.16) 82%, rgba(14,11,26,.34) 100%)}
   .ui{position:fixed;z-index:5;pointer-events:none}
   button{font-family:inherit;cursor:pointer;border:none;outline:none}
   .glass{background:rgba(255,250,240,.88);
@@ -193,8 +190,7 @@
 </head>
 <body>
 <canvas id="scene"></canvas>
-<div id="vignette"></div>
-<div id="ver">v2.1.1</div>
+<div id="ver">v2.4.0</div>
 
 <div class="ui glass" id="hud">
   <div><b id="sDist">0 m</b><span>里程</span></div>
@@ -237,7 +233,7 @@
   <div class="card">
     <h1>走到日落</h1>
     <div class="sub">SUNSET WALK · THREE.JS REMAKE · 第一人称散步</div>
-    <div class="egg" style="margin:-10px 0 12px;letter-spacing:.5px">Three.js 重制版 <span id="veilVer">v2.1.1</span></div>
+    <div class="egg" style="margin:-10px 0 12px;letter-spacing:.5px">Three.js 重制版 <span id="veilVer">v2.4.0</span></div>
     <p>一条林间小路，一直通到太阳落下去的地方。</p>
     <p>没有任务，没有终点，天会自己慢慢黑下来。<br>走累了，就找张长椅坐一会儿。</p>
     <div class="keys">

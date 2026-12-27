@@ -5,7 +5,8 @@
  * ========================================================================== */
 import * as THREE from "three";
 import {
-  VEG, CG, CH, HALF, TAU, clamp, lerp, mix, groundH, pathX, getGenChunk, mulberry, PICKS, CREEK_HALF
+  VEG, CG, CH, HALF, TAU, clamp, lerp, mix, groundH, pathX, getGenChunk, mulberry, PICKS, CREEK_HALF,
+  ATM, GLSL_CLOUD, GLSL_SHADE_VERT
 } from "./world.js";
 import { terrainSurfH } from "./terrain.js";
 
@@ -38,12 +39,13 @@ class GeoBuilder {
   }
 }
 
-/* ------------------------------ 风吹摆动注入 ------------------------------ */
+/* ------------------------------ 风吹摆动注入 + 云影 ------------------------------ */
 const WIND = { value: 0 };
+function cloudUniforms(sh) { sh.uniforms.uCloudT = ATM.uCloudT; sh.uniforms.uCloudSh = ATM.uCloudSh; }
 function windify(mat, amp) {
   mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uWindT = WIND;
-    shader.vertexShader = "uniform float uWindT;\n" + shader.vertexShader.replace(
+    shader.uniforms.uWindT = WIND; cloudUniforms(shader);
+    shader.vertexShader = "uniform float uWindT;\nvarying vec3 vShW;\n" + shader.vertexShader.replace(
       "#include <begin_vertex>",
       `#include <begin_vertex>
       #ifdef USE_INSTANCING
@@ -52,10 +54,26 @@ function windify(mat, amp) {
         float wv = sin(uWindT * 1.35 + wph) + 0.45 * sin(uWindT * 2.2 + wph * 1.7);
         transformed.x += wv * wk * wk * ${amp.toFixed(3)};
         transformed.z += wv * wk * 0.55 * ${amp.toFixed(3)};
-      #endif`
+      #endif
+      ${GLSL_SHADE_VERT}`
+    );
+    shader.fragmentShader = "uniform float uCloudT, uCloudSh;\nvarying vec3 vShW;\n" + shader.fragmentShader.replace(
+      "#include <color_fragment>",
+      "#include <color_fragment>\n" + GLSL_CLOUD
     );
   };
   mat.customProgramCacheKey = () => "wind" + amp;
+}
+/** 不加风摆的静态 Lambert 材质（树皮 / 花冠 / 石 / 道具）只注入云影 */
+function shadeFx(mat, key) {
+  mat.onBeforeCompile = (shader) => {
+    cloudUniforms(shader);
+    shader.vertexShader = "varying vec3 vShW;\n" + shader.vertexShader.replace(
+      "#include <begin_vertex>", "#include <begin_vertex>\n" + GLSL_SHADE_VERT);
+    shader.fragmentShader = "uniform float uCloudT, uCloudSh;\nvarying vec3 vShW;\n" + shader.fragmentShader.replace(
+      "#include <color_fragment>", "#include <color_fragment>\n" + GLSL_CLOUD);
+  };
+  mat.customProgramCacheKey = () => "shade-" + key;
 }
 
 /* ------------------------------ 贴图 ------------------------------ */
@@ -207,14 +225,15 @@ function lumpyGeo(detail, amp, freq, seed) {
   return g;
 }
 
-/** 针叶树（冷杉/云杉）：6 层弯垂伞裙叠塔（每层内环→外环下垂，枝缘长短相间），带底面（树下看也实心） */
-function coniferGeo() {
+/** 针叶树（冷杉/云杉）：弯垂伞裙叠塔（每层内环→外环下垂，枝缘长短相间），带底面（树下看也实心）
+ *  默认 6 层 16 边（384 面，近处高细节）；远处 LOD 传 3 层 9 边（108 面）。 */
+const CONIFER_TIERS = [
+  [0.24, 1.00, 0.30], [0.36, 0.90, 0.28], [0.48, 0.77, 0.25],
+  [0.59, 0.63, 0.22], [0.70, 0.47, 0.18], [0.80, 0.30, 0.14]
+];
+const CONIFER_TIERS_LO = [[0.24, 1.00, 0.34], [0.50, 0.72, 0.26], [0.76, 0.38, 0.17]];
+function coniferGeo(SEG = 16, tiers = CONIFER_TIERS) {
   const p = [], c = [], idx = [];
-  const SEG = 16;
-  const tiers = [
-    [0.24, 1.00, 0.30], [0.36, 0.90, 0.28], [0.48, 0.77, 0.25],
-    [0.59, 0.63, 0.22], [0.70, 0.47, 0.18], [0.80, 0.30, 0.14]
-  ];
   for (let t = 0; t < tiers.length; t++) {
     const [apexY, R, drop] = tiers[t];
     const rot = t * 0.55;
@@ -257,9 +276,9 @@ function coniferGeo() {
   return g;
 }
 
-/** 树干：底部树根外扩 + 中段轻弯的锥形圆柱（比原来 6 边直筒自然） */
-function trunkGeo() {
-  const g = new THREE.CylinderGeometry(0.56, 1, 1, 9, 5);
+/** 树干：底部树根外扩 + 中段轻弯的锥形圆柱；远处 LOD 用 6 边 2 段 */
+function trunkGeo(SEG = 9, HS = 5) {
+  const g = new THREE.CylinderGeometry(0.56, 1, 1, SEG, HS);
   g.translate(0, 0.5, 0);
   const pos = g.attributes.position;
   for (let i = 0; i < pos.count; i++) {
@@ -461,8 +480,8 @@ function barkTexture(birch) {
 /** 叶团材质：风摆（顶点）+ 世界尺度的斑驳叶簇噪声（片元）合在一次 onBeforeCompile 里 */
 function canopyFx(mat, amp, dapAmp, key) {
   mat.onBeforeCompile = (sh) => {
-    sh.uniforms.uWindT = WIND;
-    sh.vertexShader = "uniform float uWindT;\nvarying vec3 vLeaf;\n" + sh.vertexShader.replace(
+    sh.uniforms.uWindT = WIND; cloudUniforms(sh);
+    sh.vertexShader = "uniform float uWindT;\nvarying vec3 vLeaf;\nvarying vec3 vShW;\n" + sh.vertexShader.replace(
       "#include <begin_vertex>",
       `#include <begin_vertex>
       #ifdef USE_INSTANCING
@@ -473,11 +492,13 @@ function canopyFx(mat, amp, dapAmp, key) {
         transformed.z += wv * wk * 0.55 * ${amp.toFixed(3)};
         vec3 _sc = vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz));
         vLeaf = position * _sc + instanceMatrix[3].xyz * 0.31;
+        vShW = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
       #else
         vLeaf = position;
+        vShW = (modelMatrix * vec4(transformed, 1.0)).xyz;
       #endif`
     );
-    sh.fragmentShader = "varying vec3 vLeaf;\n" + sh.fragmentShader.replace(
+    sh.fragmentShader = "varying vec3 vLeaf;\nvarying vec3 vShW;\nuniform float uCloudT, uCloudSh;\n" + sh.fragmentShader.replace(
       "#include <color_fragment>",
       `#include <color_fragment>
       // 三向正弦相互调制的“叶团斑块”（乘积出圆点而不是条纹）+ 高频细碎叶光
@@ -494,7 +515,19 @@ function canopyFx(mat, amp, dapAmp, key) {
       // 受光叶簇偏暖黄绿，阴影叶簇偏冷深绿
       diffuseColor.rgb += vec3(0.040, 0.050, 0.008) * smoothstep(0.10, 0.85, _blob * 0.5 + 0.5) * ${(dapAmp * 2.0).toFixed(3)};
       diffuseColor.rgb *= 1.0 - 0.10 * smoothstep(0.30, 0.95, -_blob) * ${(dapAmp * 2.0).toFixed(3)};
+      ${GLSL_CLOUD}
       `
+    );
+    // 叶团法线扰动：用低频乘积噪声（斑块状、无条纹）给视空间法线加一点扰动，
+    // 打散球面高光/明暗，让树冠看起来是一簇簇鼓起的小叶团而不是一颗光滑的气球
+    sh.fragmentShader = sh.fragmentShader.replace(
+      "#include <normal_fragment_begin>",
+      `#include <normal_fragment_begin>
+      vec3 _jn = vec3(
+        sin(vLeaf.x * 2.3 + vLeaf.y * 1.9 + sin(vLeaf.z * 1.3) * 2.1) + 0.6 * sin(vLeaf.x * 4.7 - vLeaf.z * 3.1 + 1.3) + 0.4 * sin(vLeaf.y * 6.3 + 0.7),
+        sin(vLeaf.y * 2.7 - vLeaf.z * 1.7 + sin(vLeaf.x * 1.1) * 2.3) + 0.6 * sin(vLeaf.y * 5.1 + vLeaf.x * 3.3 + 2.1) + 0.4 * sin(vLeaf.z * 6.9 + 1.9),
+        sin(vLeaf.z * 2.1 + vLeaf.x * 2.5 + sin(vLeaf.y * 1.5) * 2.0) + 0.6 * sin(vLeaf.z * 4.9 - vLeaf.y * 3.7 + 0.4) + 0.4 * sin(vLeaf.x * 6.1 + 2.7));
+      normal = normalize(normal + _jn * (0.16 + 0.14 * _blob));`
     );
   };
   mat.customProgramCacheKey = () => "canopy-" + key;
@@ -505,21 +538,33 @@ function createKit() {
   const kit = {};
 
   kit.matCanopy = new THREE.MeshLambertMaterial({ vertexColors: true }); canopyFx(kit.matCanopy, 0.055, 0.24, "tree");
-  kit.matBark = new THREE.MeshLambertMaterial({ map: barkTexture(false) });
-  kit.matBirch = new THREE.MeshLambertMaterial({ map: barkTexture(true) });
-  kit.matStem = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  kit.matBark = new THREE.MeshLambertMaterial({ map: barkTexture(false) }); shadeFx(kit.matBark, "bark");
+  kit.matBirch = new THREE.MeshLambertMaterial({ map: barkTexture(true) }); shadeFx(kit.matBirch, "birch");
+  kit.matStem = new THREE.MeshLambertMaterial({ color: 0xffffff }); shadeFx(kit.matStem, "stem");
   kit.matGrass = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); windify(kit.matGrass, 0.14);
   kit.matReed = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); windify(kit.matReed, 0.11);
   kit.matFern = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); windify(kit.matFern, 0.07);
   kit.matBloom = new THREE.MeshLambertMaterial({ flatShading: true }); windify(kit.matBloom, 0.085);
-  kit.matPetal = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
-  kit.matCenter = new THREE.MeshLambertMaterial({ color: 0xffffff });
-  kit.matRock = new THREE.MeshLambertMaterial({ flatShading: true });
-  kit.matProp = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+  kit.matPetal = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); shadeFx(kit.matPetal, "petal");
+  kit.matCenter = new THREE.MeshLambertMaterial({ color: 0xffffff }); shadeFx(kit.matCenter, "center");
+  kit.matRock = new THREE.MeshLambertMaterial({ flatShading: true }); shadeFx(kit.matRock, "rock");
+  kit.matProp = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }); shadeFx(kit.matProp, "prop");
+  // 树/灌木/石脚下的柔和接触阴影（径向渐变暗斑，贴地；有真实阴影时加深根部、阴天/黄昏也不飘）
+  kit.matAO = new THREE.MeshBasicMaterial({
+    map: radialTex(96, [[0, "rgba(16,24,12,.66)"], [0.46, "rgba(16,24,12,.42)"], [0.82, "rgba(16,24,12,.10)"], [1, "rgba(16,24,12,0)"]]),
+    transparent: true, opacity: 0.72, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
+  });
+  kit.geoAO = new THREE.PlaneGeometry(1, 1); kit.geoAO.rotateX(-Math.PI / 2);
 
   kit.geoCanopy = lumpyGeo(2, 0.19, 2.7, 1.3);
   kit.geoBush = lumpyGeo(2, 0.24, 3.7, 4.1);
   kit.geoConifer = coniferGeo();
+  // 远处 LOD 低模（外圈区块用）：叶团 80 面、针叶 108 面、树干 36 面、石头 12 面
+  kit.geoCanopyLow = lumpyGeo(1, 0.20, 2.6, 1.3);
+  kit.geoBushLow = lumpyGeo(1, 0.26, 3.7, 4.1);
+  kit.geoConiferLow = coniferGeo(9, CONIFER_TIERS_LO);
+  kit.geoTrunkLow = trunkGeo(6, 2);
+  kit.geoRockLow = new THREE.DodecahedronGeometry(1, 0);
   kit.geoBloom = new THREE.IcosahedronGeometry(1, 0);
   kit.geoCenter = new THREE.IcosahedronGeometry(1, 0);
   kit.geoPetal = petalGeo();
@@ -635,22 +680,30 @@ export class Vegetation {
     this.group = new THREE.Group(); this.group.name = "veg";
     scene.add(this.group);
     this.chunks = new Map();
+    this._lodQ = new Set();
     this.radius = opts.radius || 2;
-    this.stats = { chunks: 0, instances: 0 };
+    this.stats = { chunks: 0, instances: 0, lod: { hi: 0, lo: 0 } };
   }
 
   _chunkKey(cx, cz) { return cx + "," + cz; }
 
-  _buildChunk(cx, cz) {
+  _buildChunk(cx, cz, hi = true) {
     const K = this.kit;
+    // 近处 3×3 区块：全细节（高模叶团 + 草/花/蕨/树苗/接触阴影/灌木花点）；
+    // 外圈区块：低模几何 + 只保留主干可见元素（树/灌丛/芦苇/石头），大幅减少三角面与 draw call
+    const G = hi ? K : {
+      geoCanopy: K.geoCanopyLow, geoBush: K.geoBushLow, geoConifer: K.geoConiferLow,
+      geoTrunk: K.geoTrunkLow, geoRock: K.geoRockLow
+    };
     const ox = cx * VEG, oz = cz * VEG;
     const grp = new THREE.Group(); grp.position.set(ox, 0, oz);
-    const trunks = [], birches = [], canopies = [], conifers = [], bushes = [], tufts = [], blooms = [], stems = [], petals = [], centers = [], reeds = [], ferns = [], rocks = [];
+    const trunks = [], birches = [], canopies = [], conifers = [], bushes = [], tufts = [], blooms = [], stems = [], petals = [], centers = [], reeds = [], ferns = [], rocks = [], aos = [];
     const picks = [];
 
     for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
       const cell = getGenChunk(cx * 2 + i, cz * 2 + j);
       for (const o of cell.objs) {
+        if (!hi && (o.t === "tuft" || o.t === "flower" || o.t === "sapling" || o.t === "fern")) continue;
         const lx = o.x - ox, lz = o.z - oz;
         // 用与地形网格一致的插值高度：远离道路的列间距很大，直接 groundH 会让坡上的植被浮空/陷地
         const gy = terrainSurfH(o.x, o.z);
@@ -658,6 +711,7 @@ export class Vegetation {
         switch (o.t) {
           case "tree": {
             const h = o.h, r = o.r;
+            if (hi) aos.push({ x: lx, y: gy + 0.7, z: lz, sx: r * 1.7, sy: 1, sz: r * 1.7, c: [255, 255, 255] });
             // 三种树形：白桦（细高、浅色树皮带横斑、黄绿疏冠）/ 针叶冷杉（叠层伞裙深绿）/ 阔叶（团簇圆冠，少量带秋色）
             const species = seed < 0.15 ? 0 : seed > 0.72 ? 1 : 2;
             if (species === 1) {
@@ -668,17 +722,21 @@ export class Vegetation {
               // 针叶整棵一个实例：5 层伞裙自带深浅叶色与受光面
               conifers.push({ x: lx, y: gy, z: lz, sx: r * 0.74 * dk, sy: h, sz: r * 0.74 * dk, ry: seed * 6, c: cc });
             } else if (species === 0) {
-              const w = clamp(r * 0.10, 2.0, 10), th = h * 0.72;
+              const w = clamp(r * 0.060, 1.5, 5.2), th = h * 0.72;   // 白桦细高：树干比阔叶细一半
               birches.push({ x: lx, y: gy, z: lz, sx: w, sy: th, sz: w, ry: seed * 3, c: jit([255, 250, 238], seed, 0.08) });
               const dk = 0.88 + seed * 0.2, zj = (seed - 0.5) * r * 0.28;
               const c1 = mix(jit([148, 176, 102], seed, 0.12), [160, 186, 110], seed * 0.30);
               const c2 = mix(jit([166, 190, 114], seed, 0.10), [182, 200, 122], seed * 0.30);
               const c3 = jit([192, 208, 130], seed, 0.08);
-              canopies.push(
+              if (hi) canopies.push(
                 { x: lx, y: gy + h * 0.82, z: lz + zj * 0.30, sx: r * 0.55 * dk, sy: r * 0.70 * dk, sz: r * 0.52 * dk, ry: seed * 6, c: c1 },
                 { x: lx - r * 0.27, y: gy + h * 0.74, z: lz - r * 0.12 + zj * 0.5, sx: r * 0.39 * dk, sy: r * 0.47 * dk, sz: r * 0.37 * dk, ry: seed * 6, c: c2 },
                 { x: lx + r * 0.31, y: gy + h * 0.77, z: lz + r * 0.16 - zj * 0.4, sx: r * 0.36 * dk, sy: r * 0.43 * dk, sz: r * 0.35 * dk, ry: seed * 6, c: c2 },
                 { x: lx - r * 0.04, y: gy + h * 0.92, z: lz + zj * 0.30, sx: r * 0.33 * dk, sy: r * 0.36 * dk, sz: r * 0.32 * dk, ry: seed * 6, c: c3 }
+              );
+              else canopies.push(
+                { x: lx, y: gy + h * 0.83, z: lz + zj * 0.3, sx: r * 0.64 * dk, sy: r * 0.80 * dk, sz: r * 0.60 * dk, ry: seed * 6, c: c1 },
+                { x: lx + r * 0.30, y: gy + h * 0.90, z: lz - r * 0.12, sx: r * 0.44 * dk, sy: r * 0.52 * dk, sz: r * 0.42 * dk, ry: seed * 6, c: c3 }
               );
             } else {
               const w = clamp(r * 0.15, 3, 20), th = Math.max(h * 0.3, h * 0.66 - r * 0.45);
@@ -694,11 +752,15 @@ export class Vegetation {
               const c2 = tint(mix(jit(base, seed, 0.12), [96, 146, 92], 0.45));
               const c3 = tint(mix(jit(base, seed, 0.10), [158, 190, 116], 0.40));
               const c4 = tint(mix(jit(base, seed, 0.12), [62, 110, 78], 0.60));
-              canopies.push(
+              if (hi) canopies.push(
                 { x: lx - w * 0.2, y: gy + cy + ry * 0.18, z: lz + zj, sx: r * 0.70 * dk, sy: ry * 0.75 * dk, sz: r * 0.67 * dk, ry: seed * 6, c: c1 },
                 { x: lx - r * 0.40, y: gy + cy - ry * 0.20, z: lz - r * 0.24 + zj * 0.5, sx: r * 0.51 * dk, sy: ry * 0.50 * dk, sz: r * 0.53 * dk, ry: seed * 6, c: c2 },
                 { x: lx + r * 0.44, y: gy + cy - ry * 0.04, z: lz + r * 0.26 - zj * 0.4, sx: r * 0.49 * dk, sy: ry * 0.46 * dk, sz: r * 0.48 * dk, ry: seed * 6, c: c2 },
                 { x: lx - r * 0.10, y: gy + cy - ry * 0.54, z: lz + zj * 0.3, sx: r * 0.40 * dk, sy: ry * 0.33 * dk, sz: r * 0.38 * dk, ry: seed * 6, c: c4 }
+              );
+              else canopies.push(
+                { x: lx - w * 0.2, y: gy + cy + ry * 0.14, z: lz + zj, sx: r * 0.78 * dk, sy: ry * 0.83 * dk, sz: r * 0.75 * dk, ry: seed * 6, c: c1 },
+                { x: lx + r * 0.36, y: gy + cy - ry * 0.24, z: lz - r * 0.22, sx: r * 0.56 * dk, sy: ry * 0.50 * dk, sz: r * 0.56 * dk, ry: seed * 6, c: c2 }
               );
             }
             break;
@@ -708,22 +770,31 @@ export class Vegetation {
             const c1 = mix(jit(C_BUSH2, seed, 0.16), [98, 148, 90], seed * 0.3);
             const c2 = mix(jit(C_BUSH1, seed, 0.14), [82, 132, 82], seed * 0.3);
             const c3 = mix(jit(C_BUSH3, seed, 0.12), [130, 174, 110], seed * 0.25);
-            bushes.push(
-              { x: lx - r * 0.42, y: gy + r * 0.40, z: lz, sx: r * 0.58, sy: r * 0.50, sz: r * 0.58, ry: seed * 6, c: c1 },
-              { x: lx + r * 0.36, y: gy + r * 0.34, z: lz + r * 0.12, sx: r * 0.53, sy: r * 0.45, sz: r * 0.53, ry: seed * 6, c: c2 },
-              { x: lx - r * 0.02, y: gy + r * 0.74, z: lz - r * 0.06, sx: r * 0.52, sy: r * 0.44, sz: r * 0.52, ry: seed * 6, c: c3 }
-            );
-            // 灌木上的小野花点缀：按 seed 分色（粉 / 白 / 黄）
-            const bcol = seed < 0.34 ? [238, 162, 150] : seed < 0.62 ? [248, 244, 232] : [248, 222, 134];
-            blooms.push(
-              { x: lx - r * 0.26, y: gy + r * 0.62, z: lz + r * 0.50, sx: 2.5, sy: 2.5, sz: 2.5, c: bcol },
-              { x: lx + r * 0.28, y: gy + r * 0.84, z: lz + r * 0.40, sx: 2.3, sy: 2.3, sz: 2.3, c: mix(bcol, [255, 255, 255], 0.16) },
-              { x: lx + r * 0.06, y: gy + r * 0.60, z: lz + r * 0.58, sx: 2.1, sy: 2.1, sz: 2.1, c: bcol }
-            );
+            if (hi) {
+              aos.push({ x: lx, y: gy + 0.6, z: lz, sx: r * 2.0, sy: 1, sz: r * 2.0, c: [255, 255, 255] });
+              bushes.push(
+                { x: lx - r * 0.42, y: gy + r * 0.40, z: lz, sx: r * 0.58, sy: r * 0.50, sz: r * 0.58, ry: seed * 6, c: c1 },
+                { x: lx + r * 0.36, y: gy + r * 0.34, z: lz + r * 0.12, sx: r * 0.53, sy: r * 0.45, sz: r * 0.53, ry: seed * 6, c: c2 },
+                { x: lx - r * 0.02, y: gy + r * 0.74, z: lz - r * 0.06, sx: r * 0.52, sy: r * 0.44, sz: r * 0.52, ry: seed * 6, c: c3 }
+              );
+              // 灌木上的小野花点缀：按 seed 分色（粉 / 白 / 黄）
+              const bcol = seed < 0.34 ? [238, 162, 150] : seed < 0.62 ? [248, 244, 232] : [248, 222, 134];
+              blooms.push(
+                { x: lx - r * 0.26, y: gy + r * 0.62, z: lz + r * 0.50, sx: 2.5, sy: 2.5, sz: 2.5, c: bcol },
+                { x: lx + r * 0.28, y: gy + r * 0.84, z: lz + r * 0.40, sx: 2.3, sy: 2.3, sz: 2.3, c: mix(bcol, [255, 255, 255], 0.16) },
+                { x: lx + r * 0.06, y: gy + r * 0.60, z: lz + r * 0.58, sx: 2.1, sy: 2.1, sz: 2.1, c: bcol }
+              );
+            } else {
+              bushes.push(
+                { x: lx - r * 0.34, y: gy + r * 0.38, z: lz, sx: r * 0.64, sy: r * 0.55, sz: r * 0.64, ry: seed * 6, c: c1 },
+                { x: lx + r * 0.30, y: gy + r * 0.34, z: lz + r * 0.10, sx: r * 0.58, sy: r * 0.50, sz: r * 0.58, ry: seed * 6, c: c3 }
+              );
+            }
             break;
           }
           case "sapling": {
             const h = 54 * o.s;
+            aos.push({ x: lx, y: gy + 0.55, z: lz, sx: 40 * o.s, sy: 1, sz: 40 * o.s, c: [255, 255, 255] });
             trunks.push({ x: lx, y: gy, z: lz, sx: 1.35, sy: h * 0.7, sz: 1.35, ry: seed * 3, c: jit([128, 102, 72], seed, 0.15) });
             canopies.push(
               { x: lx, y: gy + h * 0.94, z: lz, sx: 12 * o.s, sy: 14 * o.s, sz: 12 * o.s, ry: seed * 6, c: jit([96, 150, 88], seed, 0.14) },
@@ -757,6 +828,7 @@ export class Vegetation {
           }
           case "rock": {
             const r = 17 * o.s;
+            if (hi) aos.push({ x: lx, y: gy + 0.45, z: lz, sx: r * 1.9, sy: 1, sz: r * 1.9, c: [255, 255, 255] });
             let rc = jit(C_ROCK, seed, 0.16);
             if (seed > 0.42) rc = mix(rc, [104, 132, 100], 0.42 * (seed - 0.42) / 0.58);   // 部分石头带苔绿
             rocks.push({ x: lx, y: gy + r * 0.26, z: lz, sx: r, sy: r * 0.72, sz: r * 0.86, ry: seed * TAU, rx: (seed - 0.5) * 0.3, c: rc });
@@ -807,25 +879,50 @@ export class Vegetation {
       }
     }
 
+    // 路肩草边：紧贴路沿两侧的矮草丛（只在近处高细节区块生成），把土路与草地的硬交界揉软。
+    // 密度沿路用低频起伏调制成“一丛一丛、时疏时密”，不排成整齐的一行。
+    if (hi) {
+      const rr = mulberry(((cx * 7349 + cz * 9151) >>> 0) + 419);
+      const ph = cx * 1.7 + cz * 0.9;
+      for (let zw = oz + 3; zw < oz + VEG; zw += 8) {
+        for (let sd = -1; sd <= 1; sd += 2) {
+          const clump = 0.5 + 0.5 * Math.sin(zw * 0.043 + sd * 2.3 + ph);
+          const keep = rr() < 0.16 + 0.78 * clump * clump, t = rr(), t2 = rr(), t3 = rr(), t4 = rr(), t5 = rr();
+          if (!keep) continue;
+          const zz = zw + (t5 - 0.5) * 7;
+          const xw = pathX(zz) + sd * (HALF + 0.6 + t * t * 15);
+          const gy = terrainSurfH(xw, zz);
+          const k = 0.45 + t2 * 0.8;    // 比通用草簇矮一些、高低错落
+          tufts.push({
+            x: xw - ox, y: gy, z: zz - oz, sx: 10 + t3 * 7, sy: 14 * k, sz: 10 + t3 * 7,
+            ry: t4 * TAU, c: jit([236, 244, 224], t3, 0.18)
+          });
+        }
+      }
+    }
+
     // 合批：每类植被一个 InstancedMesh
     let inst = 0;
     const add = (geo, mat, list, cast) => { const m = makeInstanced(geo, mat, list, cast, false); if (m) { grp.add(m); inst += list.length; } };
-    add(K.geoTrunk, K.matBark, trunks, true);
-    add(K.geoTrunk, K.matBirch, birches, true);
-    add(K.geoCanopy, K.matCanopy, canopies, true);
-    add(K.geoConifer, K.matCanopy, conifers, true);
-    add(K.geoBush, K.matCanopy, bushes, true);
-    add(K.geoTuft, K.matGrass, tufts, false);
-    add(K.geoStem, K.matStem, stems, false);
-    add(K.geoPetal, K.matPetal, petals, false);
-    add(K.geoCenter, K.matCenter, centers, false);
-    add(K.geoBloom, K.matBloom, blooms, false);
+    if (hi) add(K.geoAO, K.matAO, aos, false, false);
+    add(G.geoTrunk, K.matBark, trunks, true);
+    add(G.geoTrunk, K.matBirch, birches, true);
+    add(G.geoCanopy, K.matCanopy, canopies, true);
+    add(G.geoConifer, K.matCanopy, conifers, true);
+    add(G.geoBush, K.matCanopy, bushes, true);
+    if (hi) {
+      add(K.geoTuft, K.matGrass, tufts, false);
+      add(K.geoStem, K.matStem, stems, false);
+      add(K.geoPetal, K.matPetal, petals, false);
+      add(K.geoCenter, K.matCenter, centers, false);
+      add(K.geoBloom, K.matBloom, blooms, false);
+    }
     add(K.geoReed, K.matReed, reeds, true);
-    add(K.geoFern, K.matFern, ferns, false);
-    add(K.geoRock, K.matRock, rocks, true);
+    if (hi) add(K.geoFern, K.matFern, ferns, false);
+    add(G.geoRock, K.matRock, rocks, hi);
 
     this.group.add(grp);
-    const obj = { cx, cz, group: grp, picks, inst };
+    const obj = { cx, cz, group: grp, picks, inst, hi };
     this.chunks.set(this._chunkKey(cx, cz), obj);
     return obj;
   }
@@ -843,11 +940,30 @@ export class Vegetation {
     const R = this.radius;
     for (let dz = -R; dz <= R; dz++) for (let dx = -R; dx <= R; dx++) {
       if (dx * dx + dz * dz > R * R + 1) continue;
+      const hi = Math.max(Math.abs(dx), Math.abs(dz)) <= 1;   // 近处 3×3 区块高细节，外圈低模
       const k = this._chunkKey(cx + dx, cz + dz);
-      if (!this.chunks.has(k)) this._buildChunk(cx + dx, cz + dz);
+      const c = this.chunks.get(k);
+      if (!c) this._buildChunk(cx + dx, cz + dz, hi);
+      else if (c.hi !== hi) this._lodQ.add(k);
     }
     for (const [k, c] of this.chunks) {
-      if (Math.abs(c.cx - cx) > R + 1 || Math.abs(c.cz - cz) > R + 1) this._dropChunk(k);
+      // 严格按可见晶格（与上方生成条件一致）回收，避免外圈残留区块白白占 draw call
+      const ddx = c.cx - cx, ddz = c.cz - cz;
+      if (ddx * ddx + ddz * ddz > R * R + 1) { this._dropChunk(k); this._lodQ.delete(k); }
+    }
+    // LOD 切换分摊到多帧（每帧最多重建 2 块），跨区块边界不卡顿
+    if (this._lodQ.size) {
+      let n = 2;
+      for (const k of Array.from(this._lodQ)) {
+        const c = this.chunks.get(k);
+        if (!c) { this._lodQ.delete(k); continue; }
+        const wantHi = Math.max(Math.abs(c.cx - cx), Math.abs(c.cz - cz)) <= 1;
+        if (c.hi === wantHi) { this._lodQ.delete(k); continue; }
+        this._dropChunk(k);
+        this._buildChunk(c.cx, c.cz, wantHi);
+        this._lodQ.delete(k);
+        if (--n <= 0) break;
+      }
     }
     // 小发现：轻微呼吸 + 地面光晕闪动
     for (const c of this.chunks.values()) {
@@ -862,6 +978,9 @@ export class Vegetation {
       }
     }
     this.stats.chunks = this.chunks.size;
+    let nh = 0;
+    for (const c of this.chunks.values()) if (c.hi) nh++;
+    this.stats.lod = { hi: nh, lo: this.chunks.size - nh };
   }
 
   /** 夜晚路灯亮度（0~1） */

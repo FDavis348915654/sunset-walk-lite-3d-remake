@@ -6,7 +6,8 @@
 import * as THREE from "three";
 import {
   HALF, CREEK_HALF, WATER_EDGE, TAU, clamp, lerp, mix, mulberry,
-  pathX, creekX, creekSurf, riverX, riverHalf, riverSurf, groundH, zoneAt2, flowerFieldAt2, shade, fogCol
+  pathX, creekX, creekSurf, riverX, riverHalf, riverSurf, groundH, zoneAt2, flowerFieldAt2, shade, fogCol,
+  ATM, GLSL_CLOUD
 } from "./world.js";
 
 const SEC = 240;          // 纵向分区长度
@@ -84,8 +85,8 @@ function terrainColor(x, z, h, px, out) {
   const fine = Math.sin(x * 0.21 + Math.sin(z * 0.17) * 1.4) * Math.sin(z * 0.19 - x * 0.11) * 0.5 + 0.5;
   let c = mix([124, 168, 98], [86, 136, 84], clamp(zd * 0.62 + n2 * 0.22 - 0.08, 0, 1));
   c = mix(c, [150, 182, 100], ff * 0.34);
-  c = mix(c, [158, 172, 108], patchW * 0.26);
-  c = mix(c, [82, 128, 88], patchC * 0.20);
+  c = mix(c, [158, 172, 108], patchW * 0.15);
+  c = mix(c, [82, 128, 88], patchC * 0.12);
   c = mix(c, [138, 176, 102], (fine - 0.5) * 0.16);
   // 路肩：由土色过渡到草色
   const off = Math.abs(x - px);
@@ -111,75 +112,85 @@ function terrainColor(x, z, h, px, out) {
 
 /* ------------------------------ 土路贴图（程序化，无缝纵向平铺） ------------------------------ */
 function roadTexture() {
-  const W = 512, H = 1024;
+  const W = 640, H = 1280;
   const c = document.createElement("canvas"); c.width = W; c.height = H;
   const g = c.getContext("2d");
-  g.fillStyle = "rgb(198,180,146)"; g.fillRect(0, 0, W, H);
+  g.fillStyle = "rgb(194,174,138)"; g.fillRect(0, 0, W, H);
   const r = mulberry(4242);
   const wrapY = (y, fn) => { fn(y); fn(y - H); fn(y + H); };
   // 中间被踩亮、两侧更暗的横向明暗
   let gr = g.createLinearGradient(0, 0, W, 0);
-  gr.addColorStop(0, "rgba(126,102,70,.42)"); gr.addColorStop(0.16, "rgba(160,138,104,0)");
-  gr.addColorStop(0.5, "rgba(232,214,180,.16)"); gr.addColorStop(0.84, "rgba(160,138,104,0)");
-  gr.addColorStop(1, "rgba(126,102,70,.42)");
+  gr.addColorStop(0, "rgba(120,96,64,.48)"); gr.addColorStop(0.15, "rgba(158,136,102,0)");
+  gr.addColorStop(0.5, "rgba(236,218,184,.20)"); gr.addColorStop(0.85, "rgba(158,136,102,0)");
+  gr.addColorStop(1, "rgba(120,96,64,.48)");
   g.fillStyle = gr; g.fillRect(0, 0, W, H);
-  // 边缘青苔/草屑，让硬边融进两侧草地
+  // 边缘青苔/草屑：让硬边融进两侧草地（更宽更碎）
   for (const side of [0, 1]) {
-    for (let i = 0; i < 90; i++) {
-      const x = side ? W - r() * 18 : r() * 18;
-      const y = r() * H, rx = 3 + r() * 8, ry = 4 + r() * 12;
-      const green = r() < 0.55;
-      g.fillStyle = green ? `rgba(112,134,82,${0.16 + r() * 0.22})` : `rgba(140,116,82,${0.16 + r() * 0.20})`;
+    for (let i = 0; i < 150; i++) {
+      const x = side ? W - r() * 26 : r() * 26;
+      const y = r() * H, rx = 3 + r() * 10, ry = 5 + r() * 15;
+      const green = r() < 0.58;
+      g.fillStyle = green ? `rgba(110,134,80,${0.16 + r() * 0.26})` : `rgba(138,114,80,${0.16 + r() * 0.22})`;
       wrapY(y, (yy) => { g.beginPath(); g.ellipse(x, yy, rx, ry, 0, 0, TAU); g.fill(); });
     }
   }
   // 大块暖/冷色土斑（无缝）
-  for (let i = 0; i < 46; i++) {
-    const x = r() * W, y = r() * H, rx = 22 + r() * 60, ry = 30 + r() * 80;
+  for (let i = 0; i < 80; i++) {
+    const x = r() * W, y = r() * H, rx = 26 + r() * 76, ry = 36 + r() * 100;
     const dark = r() < 0.5;
-    g.fillStyle = dark ? `rgba(150,126,92,${0.045 + r() * 0.055})` : `rgba(236,220,188,${0.045 + r() * 0.06})`;
+    g.fillStyle = dark ? `rgba(146,122,88,${0.05 + r() * 0.06})` : `rgba(238,222,192,${0.05 + r() * 0.065})`;
+    wrapY(y, (yy) => { g.beginPath(); g.ellipse(x, yy, rx, ry, 0, 0, TAU); g.fill(); });
+  }
+  // 雨后未干的深色湿斑（贴边 & 车辙里，低透明）
+  for (let i = 0; i < 16; i++) {
+    const x = r() < 0.5 ? r() * W * 0.5 : W - r() * W * 0.5;
+    const y = r() * H, rx = 14 + r() * 40, ry = 24 + r() * 70;
+    g.fillStyle = `rgba(104,86,62,${0.05 + r() * 0.06})`;
     wrapY(y, (yy) => { g.beginPath(); g.ellipse(x, yy, rx, ry, 0, 0, TAU); g.fill(); });
   }
   // 两道浅浅的磨痕（行走的流动感）
   for (const cx of [W * 0.30, W * 0.70]) {
-    gr = g.createLinearGradient(cx - 34, 0, cx + 34, 0);
-    gr.addColorStop(0, "rgba(236,222,190,0)"); gr.addColorStop(0.5, "rgba(236,222,190,.16)"); gr.addColorStop(1, "rgba(236,222,190,0)");
-    g.fillStyle = gr; g.fillRect(cx - 34, 0, 68, H);
-    g.fillStyle = "rgba(150,126,92,.09)"; g.fillRect(cx - 14, 0, 28, H);
-    g.fillStyle = "rgba(250,240,214,.10)"; g.fillRect(cx - 1.5, 0, 3, H);
+    gr = g.createLinearGradient(cx - 40, 0, cx + 40, 0);
+    gr.addColorStop(0, "rgba(238,224,192,0)"); gr.addColorStop(0.5, "rgba(238,224,192,.17)"); gr.addColorStop(1, "rgba(238,224,192,0)");
+    g.fillStyle = gr; g.fillRect(cx - 40, 0, 80, H);
+    g.fillStyle = "rgba(148,124,90,.10)"; g.fillRect(cx - 16, 0, 32, H);
+    g.fillStyle = "rgba(252,242,216,.11)"; g.fillRect(cx - 1.5, 0, 3, H);
   }
-  // 细砂砾
-  for (let i = 0; i < 900; i++) {
-    const x = r() * W, y = r() * H, s = 0.6 + r() * 2.1, dark = r() < 0.62;
-    g.fillStyle = dark ? `rgba(128,106,78,${0.08 + r() * 0.16})` : `rgba(248,238,214,${0.12 + r() * 0.20})`;
+  // 细砂砾（数量加大、略小，近景更细密）
+  for (let i = 0; i < 1700; i++) {
+    const x = r() * W, y = r() * H, s = 0.6 + r() * 2.0, dark = r() < 0.62;
+    g.fillStyle = dark ? `rgba(124,102,74,${0.08 + r() * 0.16})` : `rgba(250,240,216,${0.12 + r() * 0.20})`;
     wrapY(y, (yy) => { g.beginPath(); g.ellipse(x, yy, s * 1.45, s, 0, 0, TAU); g.fill(); });
   }
-  // 稍大的卵石（带一点暗边，近景更像小石子）
-  for (let i = 0; i < 70; i++) {
-    const x = 14 + r() * (W - 28), y = r() * H, s = 1.8 + r() * 3.2;
-    g.fillStyle = `rgba(96,84,66,${0.10 + r() * 0.12})`;
-    wrapY(y + s * 0.5, (yy) => { g.beginPath(); g.ellipse(x, yy, s * 1.25, s * 0.85, 0, 0, TAU); g.fill(); });
-    g.fillStyle = `rgba(226,212,186,${0.30 + r() * 0.25})`;
-    wrapY(y, (yy) => { g.beginPath(); g.ellipse(x, yy, s * 1.1, s * 0.72, 0, 0, TAU); g.fill(); });
+  // 稍大的卵石（暗边阴影 + 受光顶面 + 少量带青苔）
+  for (let i = 0; i < 120; i++) {
+    const x = 16 + r() * (W - 32), y = r() * H, s = 1.8 + r() * 3.6;
+    const mossy = r() < 0.16;
+    g.fillStyle = `rgba(96,84,66,${0.11 + r() * 0.13})`;
+    wrapY(y + s * 0.55, (yy) => { g.beginPath(); g.ellipse(x, yy, s * 1.28, s * 0.88, 0, 0, TAU); g.fill(); });
+    g.fillStyle = mossy ? `rgba(120,128,96,${0.42 + r() * 0.2})` : `rgba(206,194,170,${0.42 + r() * 0.24})`;
+    wrapY(y, (yy) => { g.beginPath(); g.ellipse(x, yy, s * 1.08, s * 0.70, 0, 0, TAU); g.fill(); });
+    g.fillStyle = `rgba(252,244,224,${0.26 + r() * 0.25})`;
+    wrapY(y - s * 0.22, (yy) => { g.beginPath(); g.ellipse(x - s * 0.18, yy, s * 0.52, s * 0.32, 0, 0, TAU); g.fill(); });
   }
   // 细裂纹
-  g.lineWidth = 1.2; g.strokeStyle = "rgba(114,94,70,.13)";
-  for (let i = 0; i < 9; i++) {
-    let x = 30 + r() * (W - 60), y = r() * H;
+  g.lineWidth = 1.3; g.strokeStyle = "rgba(112,92,68,.14)";
+  for (let i = 0; i < 12; i++) {
+    let x = 34 + r() * (W - 68), y = r() * H;
     g.beginPath(); g.moveTo(x, y);
-    for (let k = 0; k < 5; k++) { x += (r() - 0.5) * 30; y += 9 + r() * 16; g.lineTo(x, y); }
+    for (let k = 0; k < 5; k++) { x += (r() - 0.5) * 34; y += 10 + r() * 18; g.lineTo(x, y); }
     g.stroke();
   }
   // 零散落叶 / 枯枝 / 小花瓣
   const leafCols = ["244,217,138", "232,168,124", "214,140,110", "236,196,150", "210,160,84"];
-  for (let i = 0; i < 40; i++) {
-    const x = 12 + r() * (W - 24), y = r() * H, rx = 2 + r() * 2.8, ry = rx * 0.48, a = r() * TAU;
-    g.fillStyle = `rgba(${leafCols[Math.floor(r() * leafCols.length)]},${0.26 + r() * 0.26})`;
+  for (let i = 0; i < 64; i++) {
+    const x = 14 + r() * (W - 28), y = r() * H, rx = 2.2 + r() * 3.1, ry = rx * 0.48, a = r() * TAU;
+    g.fillStyle = `rgba(${leafCols[Math.floor(r() * leafCols.length)]},${0.28 + r() * 0.26})`;
     wrapY(y, (yy) => { g.beginPath(); g.ellipse(x, yy, rx, ry, a, 0, TAU); g.fill(); });
   }
-  g.strokeStyle = "rgba(128,104,74,.34)"; g.lineWidth = 1.5;
-  for (let i = 0; i < 5; i++) {
-    const x = 16 + r() * (W - 32), y = r() * H, len = 12 + r() * 18, a = r() * TAU;
+  g.strokeStyle = "rgba(128,104,74,.36)"; g.lineWidth = 1.6;
+  for (let i = 0; i < 9; i++) {
+    const x = 18 + r() * (W - 36), y = r() * H, len = 14 + r() * 22, a = r() * TAU;
     wrapY(y, (yy) => { g.beginPath(); g.moveTo(x, yy); g.lineTo(x + Math.cos(a) * len, yy + Math.sin(a) * len); g.stroke(); });
   }
   const t = new THREE.CanvasTexture(c);
@@ -189,17 +200,23 @@ function roadTexture() {
   return t;
 }
 
-/* 给 Lambert 材质注入世界坐标细微颗粒/斑驳，近看地面不呆板；距离越远越弱 */
+/* 给 Lambert 材质注入：世界坐标多频颗粒 + 冷暖大斑（打散顶点色在大列距上的色带）+ 云影 */
 function grainMat(mat, amp, key) {
   mat.onBeforeCompile = (sh) => {
-    sh.vertexShader = "varying vec3 vWPosM;\n" + sh.vertexShader.replace("#include <begin_vertex>",
-      "#include <begin_vertex>\n vWPosM = (modelMatrix * vec4(transformed, 1.0)).xyz;");
-    sh.fragmentShader = "varying vec3 vWPosM;\n" + sh.fragmentShader.replace("#include <color_fragment>",
+    sh.uniforms.uCloudT = ATM.uCloudT; sh.uniforms.uCloudSh = ATM.uCloudSh;
+    sh.vertexShader = "varying vec3 vShW;\n" + sh.vertexShader.replace("#include <begin_vertex>",
+      "#include <begin_vertex>\n vShW = (modelMatrix * vec4(transformed, 1.0)).xyz;");
+    sh.fragmentShader = "varying vec3 vShW;\n uniform float uCloudT, uCloudSh;\n" + sh.fragmentShader.replace("#include <color_fragment>",
       "#include <color_fragment>\n" +
-      " float _m1 = sin(vWPosM.x * 0.19 + sin(vWPosM.z * 0.13) * 1.7) * sin(vWPosM.z * 0.17 - vWPosM.x * 0.07);\n" +
-      " float _m2 = sin(vWPosM.x * 0.57 + vWPosM.z * 0.43) * sin(vWPosM.z * 0.51 - vWPosM.x * 0.37);\n" +
-      " float _m3 = sin(vWPosM.x * 0.041 + vWPosM.z * 0.033) * sin(vWPosM.z * 0.047 + 1.3);\n" +
-      " diffuseColor.rgb *= 1.0 + (_m1 * 0.55 + _m2 * 0.25 + _m3 * 0.65) * " + amp.toFixed(3) + ";");
+      " float _m1 = sin(vShW.x * 0.19 + sin(vShW.z * 0.13) * 1.7) * sin(vShW.z * 0.17 - vShW.x * 0.07);\n" +
+      " float _m2 = sin(vShW.x * 0.57 + vShW.z * 0.43) * sin(vShW.z * 0.51 - vShW.x * 0.37);\n" +
+      " float _m3 = sin(vShW.x * 0.041 + vShW.z * 0.033) * sin(vShW.z * 0.047 + 1.3);\n" +
+      " float _m4 = sin(vShW.x * 1.13 + sin(vShW.z * 0.87) * 1.9) * sin(vShW.z * 1.07 - vShW.x * 0.77);\n" +
+      " diffuseColor.rgb *= 1.0 + (_m1 * 0.55 + _m2 * 0.25 + _m3 * 0.60 + _m4 * 0.16) * " + amp.toFixed(3) + ";\n" +
+      " // 大块暖草 / 冷湿绿的着色斑（世界尺度，和顶点色互补）\n" +
+      " diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.10, 1.05, 0.86), smoothstep(0.15, 0.8, _m3) * 0.42);\n" +
+      " diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.88, 0.99, 0.92), smoothstep(0.15, 0.8, -_m3) * 0.40);\n" +
+      GLSL_CLOUD);
   };
   mat.customProgramCacheKey = () => "grain-" + key;
 }
@@ -216,19 +233,32 @@ const waterVert = `
   }`;
 const waterFrag = `
   uniform vec3 uCol, uLight, uSkyTop, uSkyHor, uFogColor, uSunDir, uSunCol, uCamPos;
-  uniform float uTime, uFogNear, uFogFar, uFlow, uOpacity, uSunStr;
+  uniform float uTime, uFogNear, uFogFar, uFlow, uOpacity, uSunStr, uWave;
   varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv;
   void main(){
     vec3 V = normalize(uCamPos - vWorld);
-    float t = uTime, px = vWorld.x, pz = vWorld.z;
-    /* 舒缓的水波法线：顺流相位（uFlow 很慢）+ 细小横向涟漪 */
-    float ph1 = pz * 0.055 - t * uFlow + sin(px * 0.045 + pz * 0.012) * 1.4;
-    float ph2 = pz * 0.021 - t * uFlow * 0.55 + px * 0.033 + 1.7;
-    float ph3 = px * 0.21 + pz * 0.16 + t * 0.5;
-    vec2 slope = vec2(
-      cos(ph2) * 0.055 + cos(ph3) * 0.020 + sin(pz * 0.13 + px * 0.11 - t * 0.7) * 0.030,
-      cos(ph1) * 0.070 + cos(ph2) * 0.030 + sin(px * 0.17 - pz * 0.09 + t * 0.6) * 0.024
-    );
+    float t = uTime, px = vWorld.x, pz = vWorld.z, ws = uWave;
+    /* 舒缓的水波法线：6 组传播方向/波长各不相同的正弦小波，坡度按各自波矢方向矢量叠加
+       （不是几个共用相位的标量波——那种写法会把水面变成一条条平行条纹）。
+       两组低频弯折 w1/w2 让波峰线自然弯曲；uFlow 很慢：溪水约 0.85 m/s、河水约 0.6 m/s。 */
+    float w1 = sin(px * 0.017 * ws + pz * 0.012 * ws + 0.8 + 1.8 * sin(pz * 0.007 * ws - t * uFlow * 0.22));
+    float w2 = sin(pz * 0.014 * ws - px * 0.010 * ws + 2.3 + 1.6 * sin(px * 0.006 * ws + t * 0.07));
+    float a1 = cos((px * 0.86 + pz * 0.51) * 0.055 * ws + w1 * 1.5 - t * uFlow);
+    float a2 = cos((px * -0.42 + pz * 0.91) * 0.100 * ws + w2 * 1.5 - t * uFlow * 0.7 + 1.4);
+    float a3 = cos((px * 0.70 - pz * 0.71) * 0.175 * ws + w1 * 2.0 + t * 0.52 + 0.8);
+    float a4 = cos((px * 0.31 + pz * 0.95) * 0.285 * ws - w2 * 2.0 + t * 0.85 + 2.1);
+    float a5 = cos((px * 0.97 - pz * 0.24) * 0.395 * ws + w1 * 2.4 - t * 0.6 + 2.9);
+    float a6 = cos((px * -0.64 - pz * 0.77) * 0.520 * ws + t * 1.1 + 1.1 + w2);
+    vec2 slope =
+      vec2( 0.86, 0.51) * (a1 * 0.040) +
+      vec2(-0.42, 0.91) * (a2 * 0.044) +
+      vec2( 0.70,-0.71) * (a3 * 0.034) +
+      vec2( 0.31, 0.95) * (a4 * 0.026) +
+      vec2( 0.97,-0.24) * (a5 * 0.019) +
+      vec2(-0.64,-0.77) * (a6 * 0.012);
+    /* 水面“风斑”：成片的地方起皱、成片的地方平静如镜；远处细碎波纹逐渐被平均掉 → 更像镜面 */
+    float gust = 0.42 + 0.58 * (0.5 + 0.5 * sin(px * 0.016 * ws + pz * 0.012 * ws + 1.1 + 1.4 * sin(pz * 0.0065 * ws - px * 0.008 * ws + 2.7)));
+    slope *= gust * mix(0.38, 1.0, smoothstep(900.0, 120.0, vFogDepth));
     vec3 n = normalize(vec3(slope.x, 1.0, slope.y));
     /* 天空反射：用反射方向近似天色（顶端天色 → 地平线色），再叠太阳方向的暖光 */
     vec3 R = reflect(-V, n);
@@ -241,12 +271,12 @@ const waterFrag = `
     float edge = min(vUv.x, 1.0 - vUv.x);
     float shallow = 1.0 - smoothstep(0.0, 0.24, edge);
     vec3 body = mix(uCol, uLight, shallow * 0.32);
-    // 俯视也能看到水下的柔和明暗波纹，不至于是一整块平色
-    body += uLight * (0.5 + 0.5 * sin(ph1 * 1.35 + ph2 * 0.6)) * 0.060;
-    body += uLight * (0.5 + 0.5 * sin(ph2 * 1.8 - ph1 * 0.4 + 0.8)) * 0.035;
+    // 俯视也能看到水下的柔和明暗斑纹（交叉波乘积 → 斑块状），不至于是一整块平色
+    body += uLight * (0.5 + 0.5 * (a3 * a4 + a2 * a5)) * 0.055;
+    body += uLight * (0.5 + 0.5 * (a1 * a5 + a2 * a4)) * 0.030;
     /* 太阳波光 + 顺流柔光 */
     float glint = pow(max(dot(R, uSunDir), 0.0), 90.0) * 1.6 + pow(sunRef, 20.0) * 0.16;
-    float ripple = 0.55 + 0.45 * sin(ph1 * 1.7 + ph3 * 0.5);
+    float ripple = 0.55 + 0.45 * (a3 * a5 + a4 * a6);
     vec3 col = mix(body, refl, fres * 0.72);
     col += uSunCol * glint * ripple * uSunStr;
     /* 岸线细浪：很淡的一线亮边，随水流缓慢呼吸 */
@@ -255,7 +285,8 @@ const waterFrag = `
     col = mix(col, mix(uLight, uSunCol, 0.25), foam * 0.30);
     float f = smoothstep(uFogNear, uFogFar, vFogDepth);
     col = mix(col, uFogColor, f);
-    gl_FragColor = vec4(col, uOpacity);
+    // 输出线性光，交给 post 统一 tone map + sRGB
+    gl_FragColor = vec4(pow(max(col, 0.0), vec3(2.2)), uOpacity);
   }`;
 
 
@@ -284,13 +315,14 @@ export class TerrainSystem {
         uSunDir: { value: new THREE.Vector3(0, 0.3, 1) }, uSunCol: { value: new THREE.Vector3(1, 0.85, 0.65) },
         uCamPos: { value: new THREE.Vector3(0, 0, 0) }, uSunStr: { value: 1 },
         uFogColor: { value: new THREE.Vector3(1, 1, 1) }, uTime: { value: 0 },
-        uFogNear: { value: 130 }, uFogFar: { value: 1180 }, uFlow: { value: 34 }, uOpacity: { value: 0.9 }
+        uFogNear: { value: 130 }, uFogFar: { value: 1180 }, uFlow: { value: 34 }, uOpacity: { value: 0.9 }, uWave: { value: 1 }
       },
       vertexShader: waterVert, fragmentShader: waterFrag
     });
     // uFlow 调小到原来的 ~1/15：溪水约 0.85 m/s、河水约 0.6 m/s，画面是缓缓流动而不是急流
-    this.creekMat = mkWater(); this.creekMat.uniforms.uFlow.value = 2.6; this.creekMat.uniforms.uOpacity.value = 0.88;
-    this.riverMat = mkWater(); this.riverMat.uniforms.uFlow.value = 1.8; this.riverMat.uniforms.uOpacity.value = 0.93;
+    // uWave：溪流窄而浅 → 波纹更细更密（1.2）；湖/河开阔 → 大而缓的水面起伏（0.72）
+    this.creekMat = mkWater(); this.creekMat.uniforms.uFlow.value = 2.6; this.creekMat.uniforms.uOpacity.value = 0.88; this.creekMat.uniforms.uWave.value = 1.2;
+    this.riverMat = mkWater(); this.riverMat.uniforms.uFlow.value = 1.8; this.riverMat.uniforms.uOpacity.value = 0.93; this.riverMat.uniforms.uWave.value = 0.72;
   }
 
   _buildSection(k) {
