@@ -7,6 +7,11 @@ export function createAudio() {
     ctx: null, master: null, windG: null, muted: false,
     musicT: 0.35, musicStep: 0, lastCricket: 0, noteCount: 0
   };
+  const MASTER_VOL = 0.62;
+  // 静音 / 取消静音的过渡：不再直接改 gain.value（硬切会有「啪」的跳变、音乐瞬间断掉），
+  // 改在 master 增益上做指数趋近（setTargetAtTime，时间常数 0.10s ≈ 0.35s 基本走完）——
+  // 和真实响度感知（对数）更接近，淡出淡入都自然，反复快速切换也从当前值平滑接续。
+  const FADE_TAU = 0.10;
   const CHORDS = [[0, 4, 7], [9, 12, 16], [5, 9, 12], [7, 11, 14]];
   const ARP = [0, 1, 2, 1, 0, 2, 1, 2];
 
@@ -15,7 +20,7 @@ export function createAudio() {
     try {
       const AC = new (window.AudioContext || window.webkitAudioContext)();
       A.ctx = AC;
-      A.master = AC.createGain(); A.master.gain.value = A.muted ? 0 : 0.62; A.master.connect(AC.destination);
+      A.master = AC.createGain(); A.master.gain.value = A.muted ? 0 : MASTER_VOL; A.master.connect(AC.destination);
       const len = AC.sampleRate * 2, b = AC.createBuffer(1, len, AC.sampleRate), d = b.getChannelData(0);
       for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
       const s = AC.createBufferSource(); s.buffer = b; s.loop = true;
@@ -25,9 +30,17 @@ export function createAudio() {
     } catch (e) { A.ctx = null; }
   };
   A.resume = function () { if (A.ctx && A.ctx.state === "suspended") A.ctx.resume(); };
-  A.setMuted = function (m) {
+  A.setMuted = function (m, instant) {
     A.muted = !!m;
-    if (A.master) A.master.gain.value = A.muted ? 0 : 0.62;
+    if (!A.master) return;
+    try {
+      const g = A.master.gain, now = A.ctx.currentTime, target = A.muted ? 0 : MASTER_VOL;
+      if (instant) { g.cancelScheduledValues(now); g.setValueAtTime(target, now); return; }   // 初始化阶段直接设值
+      // 从「当前正在过渡的值」接着走，不会因为连按而跳变
+      if (g.cancelAndHoldAtTime) g.cancelAndHoldAtTime(now); else g.cancelScheduledValues(now);
+      // 静音时从当前值指数趋近 0；取消静音从当前值趋近 MASTER_VOL
+      g.setTargetAtTime(target, now, FADE_TAU);
+    } catch (e) { A.master.gain.value = A.muted ? 0 : MASTER_VOL; }
   };
 
   function tone(f, dur, type, vol, slide, at) {

@@ -252,7 +252,7 @@ export class SkySystem {
         uTop: { value: rawRGB(now.top) }, uMid: { value: rawRGB(now.mid) }, uHor: { value: rawRGB(now.hor) },
         uSunDir: { value: new THREE.Vector3(0, 0.2, 1) }, uSunCol: { value: new THREE.Vector3(1, 0.7, 0.4) },
         uGlow: { value: 0.4 }, uBand: { value: 0.3 }, uFog: { value: new THREE.Vector3(0.8, 0.78, 0.7) },
-        uTime: { value: 0 }, uCloudCover: { value: 0.20 }, uCloudAlpha: { value: 0.82 },
+        uTime: { value: 0 }, uCloudCover: { value: 0.20 }, uCloudAlpha: { value: 0.82 }, uMilky: { value: 0 },
         uCloudLit: { value: new THREE.Vector3(0.95, 0.93, 0.9) }, uCloudDark: { value: new THREE.Vector3(0.45, 0.5, 0.62) },
         tWeather: { value: cloudWeatherTex(256) }, tDetail: { value: cloudDetailTex(256) }
       },
@@ -266,7 +266,7 @@ export class SkySystem {
         }`,
       fragmentShader: `
         uniform vec3 uTop, uMid, uHor, uSunDir, uSunCol, uFog, uCloudLit, uCloudDark;
-        uniform float uGlow, uBand, uTime, uCloudCover, uCloudAlpha;
+        uniform float uGlow, uBand, uTime, uCloudCover, uCloudAlpha, uMilky;
         uniform sampler2D tWeather, tDetail;
         varying vec3 vDir;
         /* mediump 安全的哈希（小系数 + mod，不依赖大数 fract 精度） */
@@ -295,6 +295,19 @@ export class SkySystem {
           col += uSunCol * (pow(sd, 10.0) * 0.11 + pow(sd, 80.0) * 0.32) * uGlow;
           // 低太阳时太阳一侧的横向晚霞
           col += uSunCol * uBand * pow(sd, 1.5) * smoothstep(-0.02, 0.10, h) * (1.0 - smoothstep(0.10, 0.42, h)) * 0.15;
+
+          /* 银河（v2.8.2）：深夜才出现的极淡乳白光带，沿固定大圆（法线 0.42,0.58,-0.70）斜跨天穹；
+             用细节图噪声切出明暗云絮与中间一条暗尘带，强度刻意压得很低（不让它抢走天空的夜色）。 */
+          if (uMilky > 0.01 && h > 0.01) {
+            float bd = dot(d, vec3(0.42, 0.58, -0.70));
+            float bm = exp(-bd * bd / 0.028);                       // 带宽 σ≈0.167 rad
+            vec2 mcp = d.xz / (0.5 + 0.8 * h);
+            float n1 = texture2D(tDetail, mcp * 0.95 + vec2(0.13, 0.57)).r;
+            float n2 = texture2D(tDetail, mcp * 2.7 + vec2(0.71, 0.23)).g;
+            float lane = 1.0 - smoothstep(0.28, 0.72, n2) * 0.55;   // 暗尘带
+            float mw = bm * (0.45 + 0.55 * n1) * lane * smoothstep(0.0, 0.22, h) * uMilky;
+            col += vec3(0.52, 0.60, 0.82) * mw * 0.090;
+          }
 
           /* 云（v2.8.0 重做）：天气图决定「哪里有云」（整片天穹只铺一张、不重复）、Perlin-Worley 细节决定「云长什么样」，
              两层壳（高层薄云 → 低层积云）各自平流、各自速度，互不成复制关系；扭曲场打散噪声的网格感。 */
@@ -380,41 +393,130 @@ export class SkySystem {
     this.dome.renderOrder = -1000; this.dome.frustumCulled = false;
     scene.add(this.dome);
 
-    /* —— 星星（半径大于远山，自然被山脊遮挡） —— */
+    /* —— 星星（v2.8.2 重做：参考真实夜空/原版，分级亮度 + 色温 + 低空消光 + 银河带分布） ——
+       原版（sunset-walk-lite）是 150 颗均匀小点：`rgba(255,248,225)`、`s=0.6..2.0`、`a=(.35+.65|sin(1.4t+p)|)·night`。
+       这里保留「暖白闪烁点」的观感，但按真实星空规律分布：
+         · 亮度按视星等幂律：绝大多数是很暗的小星点，只有极少数（~2%）是明显的大亮星（不再是 520 颗一样大的白点）；
+         · 色温：蓝白 / 白 / 暖黄 / 橙红 四种恒星色（蓝白与白为主，暖色少）；
+         · 低空大气消光：地平线附近逐渐暗下去并更小（含更多大气抖动 → 闪烁幅度随高度变强）；
+         · 40% 的星落在斜跨天穹的「银河带」里（沿大圆呈高斯散布），其余均匀铺满；配合穹顶里淡淡的银河辉光；
+         · 闪烁用两个不同频率正弦相乘（不再用 |sin| 的机械脉冲），每颗星有自己的闪烁频率与相位；
+         · 云多时整体变暗（uCloudDim）→ 不会在大片云席上「星点穿透」那么假。 */
+    this.milkyN = new THREE.Vector3(0.42, 0.58, -0.70).normalize();
     {
-      const N = 520, r = mulberry(99);
+      const N = this.q.touch ? 520 : 860, r = mulberry(991);
+      const gn = this.milkyN;
+      const e1 = new THREE.Vector3().crossVectors(gn, new THREE.Vector3(0, 1, 0)).normalize();
+      const e2 = new THREE.Vector3().crossVectors(gn, e1).normalize();
       const pos = new Float32Array(N * 3), ph = new Float32Array(N), sz = new Float32Array(N);
+      const al = new Float32Array(N), tw = new Float32Array(N), col = new Float32Array(N * 3);
+      const warp = (lo, hi) => lo + r() * (hi - lo);
       for (let i = 0; i < N; i++) {
-        const az = r() * TAU, y = 0.03 + Math.pow(r(), 0.8) * 0.95, c = Math.sqrt(1 - y * y), R = 4300;
-        pos[i * 3] = Math.sin(az) * c * R; pos[i * 3 + 1] = y * R; pos[i * 3 + 2] = Math.cos(az) * c * R;
-        ph[i] = r() * 6; sz[i] = 1.2 + r() * 2.6;
+        let dx, dy, dz;
+        if (r() < 0.40) {
+          // 银河带：绕大圆随机角度，沿法线方向高斯散布（σ≈0.10 rad ≈ 5.7°）
+          const th = r() * TAU, g = Math.sqrt(-2 * Math.log(Math.max(1e-6, r()))) * Math.cos(TAU * r()) * 0.10;
+          const c = Math.cos(g), s = Math.sin(g), ct = Math.cos(th), st = Math.sin(th);
+          dx = (e1.x * ct + e2.x * st) * c + gn.x * s;
+          dy = (e1.y * ct + e2.y * st) * c + gn.y * s;
+          dz = (e1.z * ct + e2.z * st) * c + gn.z * s;
+          const l = Math.hypot(dx, dy, dz) || 1; dx /= l; dy /= l; dz /= l;
+          if (dy < 0.02) { dy = 0.02 + r() * 0.6; const cc = Math.sqrt(Math.max(0, 1 - dy * dy)), aa = r() * TAU; dx = Math.sin(aa) * cc; dz = Math.cos(aa) * cc; }
+        } else {
+          const az = r() * TAU, y = 0.015 + r() * 0.985, cc = Math.sqrt(Math.max(0, 1 - y * y));
+          dx = Math.sin(az) * cc; dy = y; dz = Math.cos(az) * cc;
+        }
+        const R = 4300;
+        pos[i * 3] = dx * R; pos[i * 3 + 1] = dy * R; pos[i * 3 + 2] = dz * R;
+        // 视星等：b 偏向暗端（幂律），极少数特亮大星
+        const b = Math.pow(r(), 2.6), big = Math.pow(r(), 7.0);
+        sz[i] = 1.05 + b * 1.75 + big * 2.7;
+        al[i] = Math.min(1.15, 0.22 + b * 0.55 + big * 0.55);
+        ph[i] = r() * 6.283; tw[i] = 0.75 + r() * 2.3;
+        const ct = r();
+        let cr, cg, cb;
+        if (ct < 0.08) { cr = 1.0; cg = 0.80; cb = 0.58; }          // 橙红（K/M 型）
+        else if (ct < 0.26) { cr = 1.0; cg = 0.93; cb = 0.80; }     // 暖黄（G 型）
+        else if (ct < 0.72) { cr = 0.96; cg = 0.97; cb = 1.0; }     // 白
+        else { cr = 0.76; cg = 0.85; cb = 1.0; }                    // 蓝白（B/A 型）
+        col[i * 3] = cr; col[i * 3 + 1] = cg; col[i * 3 + 2] = cb;
       }
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
       geo.setAttribute("aPhase", new THREE.BufferAttribute(ph, 1));
       geo.setAttribute("aSize", new THREE.BufferAttribute(sz, 1));
+      geo.setAttribute("aAlpha", new THREE.BufferAttribute(al, 1));
+      geo.setAttribute("aTw", new THREE.BufferAttribute(tw, 1));
+      geo.setAttribute("aColor", new THREE.BufferAttribute(col, 3));
       this.starMat = new THREE.ShaderMaterial({
         transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
-        uniforms: { uTime: { value: 0 }, uNight: { value: 0 }, uPixelRatio: { value: 1 } },
+        uniforms: { uTime: { value: 0 }, uNight: { value: 0 }, uPixelRatio: { value: 1 }, uCloudDim: { value: 1 } },
         vertexShader: `
-          attribute float aPhase; attribute float aSize;
-          uniform float uTime, uNight, uPixelRatio; varying float vA;
+          attribute float aPhase; attribute float aSize; attribute float aAlpha; attribute float aTw; attribute vec3 aColor;
+          uniform float uTime, uNight, uPixelRatio, uCloudDim; varying float vA; varying vec3 vCol;
           void main(){
             gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-            vA = (0.35 + 0.65 * abs(sin(uTime * 1.4 + aPhase))) * uNight;
-            gl_PointSize = aSize * uPixelRatio;
+            vec3 nd = normalize(position);
+            float ext = smoothstep(0.015, 0.26, nd.y);                  // 低空大气消光：越靠地平线越暗越小
+            float twk = sin(uTime * aTw + aPhase) * sin(uTime * aTw * 0.43 + aPhase * 1.7);
+            float amp = 0.16 + 0.40 * (1.0 - ext);                      // 低空星闪烁更明显（真实观感）
+            vA = aAlpha * ext * (1.0 - amp * twk) * uNight * uCloudDim;
+            vCol = aColor;
+            gl_PointSize = max(1.0, aSize * uPixelRatio * (0.70 + 0.30 * ext));
           }`,
         fragmentShader: `
-          varying float vA;
+          varying float vA; varying vec3 vCol;
           void main(){
-            float d = length(gl_PointCoord - 0.5);
-            float a = smoothstep(0.5, 0.08, d) * vA;
-            gl_FragColor = vec4(pow(vec3(1.0, 0.97, 0.88), vec3(2.2)), a);
+            float d = length(gl_PointCoord - 0.5) * 2.0;
+            if (d > 1.0) discard;
+            float core = smoothstep(1.0, 0.0, d); core *= core;        // 亮核
+            float glow = exp(-d * d * 4.5) * 0.42;                      // 柔和光晕
+            float a = (core + glow) * vA;
+            if (a < 0.002) discard;
+            gl_FragColor = vec4(pow(max(vCol, 0.0), vec3(2.2)), a);
           }`
       });
       this.stars = new THREE.Points(geo, this.starMat);
       this.stars.frustumCulled = false; this.stars.renderOrder = -900;
       scene.add(this.stars);
+    }
+
+    /* —— 流星（v2.8.2）：低概率偶发流星；更少见的一场「流星雨」（同一辐射点 5~10 颗）。
+       用 3 个可复用的面片槽（PlaneGeometry 1×1，uv.x 0 尾 → 1 头），片元画「亮头 + 渐隐长尾」，
+       加法混合；每帧让流星头沿大圆切向飞、尾巴跟在后面逐渐拉长。只在足够黑的夜空出现（night>~0.45），白天/暮色不出。 */
+    {
+      this.meteorGeo = new THREE.PlaneGeometry(1, 1);
+      this.meteors = [];
+      for (let i = 0; i < 3; i++) {
+        const mat = new THREE.ShaderMaterial({
+          transparent: true, depthWrite: false, depthTest: true, blending: THREE.AdditiveBlending, fog: false, side: THREE.DoubleSide,
+          uniforms: { uAlpha: { value: 0 }, uColor: { value: new THREE.Vector3(0.85, 0.92, 1.0) } },
+          vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+          fragmentShader: `
+            uniform float uAlpha; uniform vec3 uColor; varying vec2 vUv;
+            void main(){
+              float x = vUv.x;                             // 0 尾 → 1 头
+              float tail = pow(clamp(x, 0.0, 1.0), 2.6);
+              float head = smoothstep(0.90, 1.0, x);
+              float thin = 1.0 - smoothstep(0.0, 1.0, abs(vUv.y - 0.5) * 2.0);
+              float core = thin * thin;
+              float a = (tail * (0.28 + 0.72 * core) + head * 0.9 * core) * uAlpha;
+              if (a < 0.004) discard;
+              gl_FragColor = vec4(pow(uColor, vec3(2.2)) * (1.0 + head * 1.3), a);
+            }`
+        });
+        const m = new THREE.Mesh(this.meteorGeo, mat);
+        m.visible = false; m.frustumCulled = false; m.renderOrder = -880;
+        scene.add(m);
+        this.meteors.push({ mesh: m, live: false, p: 0, dur: 0.5, len: 800, width: 15, R: 4050, alpha: 1,
+          dir: new THREE.Vector3(), tangent: new THREE.Vector3(), col: new THREE.Vector3(0.9, 0.94, 1.0) });
+      }
+      this._meteorNext = 11 + Math.random() * 18;          // 下一颗偶发流星（秒）
+      this._meteorShowerNext = 75 + Math.random() * 110;   // 下一场流星雨（秒）
+      this._showerLeft = 0; this._showerT = 0;
+      this._showerAz = 0; this._showerEl = 0.5; this._showerDir = new THREE.Vector3();
+      this._mv = new THREE.Vector3(); this._mh = new THREE.Vector3(); this._mt = new THREE.Vector3(); this._mMid = new THREE.Vector3();
+      this._mX = new THREE.Vector3(); this._mY = new THREE.Vector3(); this._mZ = new THREE.Vector3(); this._mM = new THREE.Matrix4();
     }
 
     /* —— 太阳（放在远山之外：自然被山脊遮住） —— */
@@ -503,6 +605,130 @@ export class SkySystem {
     this.shadowOn = on; this.sunLight.castShadow = on;
   }
 
+  /* ------------------------------ 流星（v2.8.2） ------------------------------ */
+  /** 发射一颗流星（测试/内部用）。opt: { az, el, dir:{x,y,z}, jitter } */
+  _spawnMeteor(camPos, opt) {
+    const s = this.meteors.find((m) => !m.live);
+    if (!s) return false;
+    let az, el;
+    if (opt && opt.az !== undefined) { az = opt.az; el = opt.el; }
+    else {
+      // 优先落在镜头朝向附近（抬头看天时容易看到）
+      this.camera.getWorldDirection(this._mv);
+      const lookDown = this._mv.y < -0.45;
+      const camYaw = Math.atan2(this._mv.x, this._mv.z);
+      az = lookDown ? Math.random() * TAU : camYaw + (Math.random() * 2 - 1) * 1.15;
+      el = 0.24 + Math.random() * 0.80;
+    }
+    if (opt && opt.jitter) { az += (Math.random() * 2 - 1) * opt.jitter; el += (Math.random() * 2 - 1) * opt.jitter * 0.6; }
+    el = clamp(el, 0.12, 1.35);
+    const ce = Math.cos(el);
+    const d0 = s.dir.set(Math.sin(az) * ce, Math.sin(el), Math.cos(az) * ce);
+    // 运动切向：随机切向且略向斜下方；流星雨传同一 dir（各颗近平行）
+    let tx, ty, tz;
+    if (opt && opt.dir) {
+      const j = (Math.random() * 2 - 1) * 0.06 * (opt.jitter ? 1 : 0);
+      tx = opt.dir.x + j; ty = opt.dir.y + j * 0.4; tz = opt.dir.z - j * 0.6;
+      const dot = tx * d0.x + ty * d0.y + tz * d0.z;
+      tx -= d0.x * dot; ty -= d0.y * dot; tz -= d0.z * dot;
+    } else {
+      for (let k = 0; k < 10; k++) {
+        const vx = Math.random() * 2 - 1, vy = Math.random() * 2 - 1, vz = Math.random() * 2 - 1;
+        const dot = vx * d0.x + vy * d0.y + vz * d0.z;
+        tx = vx - d0.x * dot; ty = vy - d0.y * dot; tz = vz - d0.z * dot;
+        const l = Math.hypot(tx, ty, tz);
+        if (l > 0.25 && ty / l < -0.25) break;
+        if (k === 9) { tx = -d0.z; ty = -0.35; tz = d0.x; }
+      }
+    }
+    const tl = Math.hypot(tx, ty, tz) || 1;
+    s.tangent.set(tx / tl, ty / tl, tz / tl);
+    s.live = true; s.p = 0;
+    s.dur = 0.40 + Math.random() * 0.34;
+    s.len = 640 + Math.random() * 860;
+    s.width = 16 + Math.random() * 14;
+    s.alpha = 0.55 + Math.random() * 0.45;
+    const warm = Math.random();
+    s.col.set(0.80 + 0.20 * warm, 0.88 - 0.06 * warm, 1.0 - 0.28 * warm);   // 多数冷白偏蓝，少数暖白
+    s.mesh.material.uniforms.uColor.value.copy(s.col);
+    return true;
+  }
+  /** 供测试/脚本触发：立刻来一颗偶发流星（shower=false）或一场流星雨（shower=true，5 颗同辐射点） */
+  spawnMeteor(shower, n) {
+    if (!shower) return this._spawnMeteor(this.camera.position);
+    this.camera.getWorldDirection(this._mv);
+    const az = Math.atan2(this._mv.x, this._mv.z) + (Math.random() * 2 - 1) * 0.9;
+    const el = 0.35 + Math.random() * 0.45;
+    this._showerAz = az; this._showerEl = el;
+    // 流星雨运动方向：取辐射点处的固定切向（斜向下）
+    const ce = Math.cos(el);
+    const dx = Math.sin(az) * ce, dy = Math.sin(el), dz = Math.cos(az) * ce;
+    const tx = -dz, ty = -0.45, tz = dx, l = Math.hypot(tx, ty, tz);
+    this._showerDir.set(tx / l, ty / l, tz / l);
+    this._showerLeft = n || 5; this._showerT = 0.05;
+    return true;
+  }
+  _updateMeteors(camPos, time, sky, dt) {
+    const nightK = clamp((sky.night - 0.42) / 0.40, 0, 1);
+    if (dt > 0 && nightK > 0.05) {
+      // 偶发流星：平均约 20 秒一颗（低概率）
+      this._meteorNext -= dt;
+      if (this._meteorNext <= 0) { this._meteorNext = 13 + Math.random() * 24; this._spawnMeteor(camPos); }
+      // 流星雨：平均 2 分钟左右一场
+      this._meteorShowerNext -= dt;
+      if (this._meteorShowerNext <= 0) {
+        this._meteorShowerNext = 85 + Math.random() * 120;
+        // 辐射点落在镜头朝向附近（不然流星雨常发生在背后、玩家看不见）
+        this.camera.getWorldDirection(this._mv);
+        const lookDown = this._mv.y < -0.45;
+        const az = lookDown ? Math.random() * TAU : Math.atan2(this._mv.x, this._mv.z) + (Math.random() * 2 - 1) * 1.0;
+        const el = 0.35 + Math.random() * 0.45, ce = Math.cos(el);
+        this._showerAz = az; this._showerEl = el;
+        const dx = Math.sin(az) * ce, dy = Math.sin(el), dz = Math.cos(az) * ce;
+        const tx = -dz, ty = -0.45, tz = dx, l = Math.hypot(tx, ty, tz);
+        this._showerDir.set(tx / l, ty / l, tz / l);
+        this._showerLeft = 5 + Math.floor(Math.random() * 6);
+        this._showerT = 0.12;
+      }
+      if (this._showerLeft > 0) {
+        this._showerT -= dt;
+        if (this._showerT <= 0) {
+          this._showerT = 0.10 + Math.random() * 0.32;
+          this._showerLeft--;
+          this._spawnMeteor(camPos, { az: this._showerAz, el: this._showerEl, dir: this._showerDir, jitter: 0.14 });
+        }
+      }
+    }
+    for (const s of this.meteors) {
+      if (!s.live) { s.mesh.visible = false; continue; }
+      s.p += dt / s.dur;
+      if (s.p >= 1 || nightK <= 0.02) { s.live = false; s.mesh.visible = false; continue; }
+      // 头部沿大圆前进：dir 与 tangent 线性叠加后归一 × R
+      const arcMax = s.len / s.R, arc = s.p * arcMax * 1.35;
+      const trail = Math.min(arc, arcMax);                      // 尾巴越来越长，到 arcMax 后定长跟着走
+      const hx = s.dir.x + s.tangent.x * arc, hy = s.dir.y + s.tangent.y * arc, hz = s.dir.z + s.tangent.z * arc;
+      const hl = Math.hypot(hx, hy, hz) || 1, hr = s.R / hl;
+      const tx2 = s.dir.x + s.tangent.x * (arc - trail), ty2 = s.dir.y + s.tangent.y * (arc - trail), tz2 = s.dir.z + s.tangent.z * (arc - trail);
+      const tl = Math.hypot(tx2, ty2, tz2) || 1, tr2 = s.R / tl;
+      const head = this._mh.set(camPos.x + hx * hr, camPos.y + hy * hr, camPos.z + hz * hr);
+      const tail = this._mt.set(camPos.x + tx2 * tr2, camPos.y + ty2 * tr2, camPos.z + tz2 * tr2);
+      const mid = this._mMid.addVectors(head, tail).multiplyScalar(0.5);   // ★ 独立向量（_mX 下面要拿来当方向轴，不能复用）
+      const lenW = head.distanceTo(tail);
+      if (lenW < 1) { continue; }
+      this._mX.copy(head).sub(tail).normalize();                // 局部 +X：尾 → 头
+      this._mZ.copy(camPos).sub(mid).normalize();               // 局部 +Z：朝向相机（面片正对镜头）
+      this._mY.crossVectors(this._mZ, this._mX).normalize();
+      this._mZ.crossVectors(this._mX, this._mY).normalize();
+      this._mM.makeBasis(this._mX, this._mY, this._mZ);
+      s.mesh.quaternion.setFromRotationMatrix(this._mM);
+      s.mesh.position.copy(mid);
+      s.mesh.scale.set(lenW, s.width, 1);
+      s.mesh.visible = true;
+      const env = Math.min(1, s.p / 0.10) * (1 - Math.max(0, (s.p - 0.45) / 0.55) ** 2);
+      s.mesh.material.uniforms.uAlpha.value = s.alpha * env * nightK;
+    }
+  }
+
   /**
    * @param {THREE.Vector3} camPos 相机位置
    * @param {{fog:THREE.Fog}} env 场景 fog
@@ -548,6 +774,9 @@ export class SkySystem {
     u.uCloudDark.value.copy(rawRGB(cd));
     // 云的通透度也随云量：晴朗时剩下的薄云更淡（免得太空也有存在感），多云时接近满不透明
     u.uCloudAlpha.value = (0.86 - sky.night * 0.45) * (0.88 + 0.12 * clamp(e * 1.3, 0, 1)) * (0.55 + 0.45 * clamp(cover / 0.16, 0, 1));
+    // 银河辉光 / 星星云遮挡：入夜才渐显；云量越大星星越暗（云席后的星不应透出来）
+    u.uMilky.value = clamp((sky.night - 0.30) / 0.55, 0, 1);
+    const cloudDim = 1 - clamp((cover - 0.05) / 0.22, 0, 1) * 0.80;
     // 云影：白天有云时地面/树冠上有缓慢漂移的柔和暗斑，入夜归零
     ATM.uCloudT.value = ctime;
     ATM.uCloudSh.value = clamp((e - 0.02) * 3.0, 0, 1) * 0.34 * (0.12 + 1.9 * cover);   // 云影随云量：晴天几乎没有云影
@@ -558,6 +787,8 @@ export class SkySystem {
     this.starMat.uniforms.uTime.value = time;
     this.starMat.uniforms.uNight.value = clamp((sky.night - 0.15) / 0.6, 0, 1);
     this.starMat.uniforms.uPixelRatio.value = this.q.dpr;
+    this.starMat.uniforms.uCloudDim.value = cloudDim;
+    this._updateMeteors(camPos, time, sky, dt || 0);
     {
       const d = this._v.set(Math.sin(MOON_AZ) * Math.cos(0.42), Math.sin(0.42), Math.cos(MOON_AZ) * Math.cos(0.42));
       this.moon.position.copy(camPos).addScaledVector(d, 3900);

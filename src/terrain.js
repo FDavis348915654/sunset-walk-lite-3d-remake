@@ -386,7 +386,7 @@ const waterVert = `
 const waterFrag = `
   uniform vec3 uCol, uLight, uSkyTop, uSkyHor, uFogColor, uSunDir, uSunCol, uCamPos, uVegA, uVegB;
   uniform float uTime, uFogNear, uFogFar, uFlow, uOpacity, uSunStr, uWave, uEnvOn;
-  uniform float uStream, uFlowSpeed;      // v2.8.0：顺流强度（溪 1 / 河 0.35）与河心流速（单位/秒）
+  uniform float uStream, uFlowSpeed;      // v2.8.2：顺流强度（溪 1 / 河 0.35）与河心流速（单位/秒）
   uniform samplerCube tEnv, tEnvPrev;
   uniform sampler2D tFlow;                // 顺流涟漪 / 泡沫丝贴图（见 flowTexture）
   uniform float uEnvBlend;
@@ -420,57 +420,59 @@ const waterFrag = `
     // 浅水区波纹小（贴岸几乎被岸线抹平）、越往深处波纹越足
     lslope *= mix(0.28, 1.0, smoothstep(0.25, 3.2, dep));
 
-    /* —— 顺流平流（v2.8.0）：业界做法（Vlachos 2010 双相位 flow-map 平流 / Max & Becker 1995 移动纹理）——
-       旧版只有 6 组各向同性正弦波，相位速度方向杂乱且慢，水面像静止的闪烁镜面、看不出水在流。
-       现在把「顺流拉长的涟漪斜率 + 泡沫丝」贴图沿真实河道切线逐像素平流：
-         · 流向 = 顶点带下来的河道切向 aTan（下游 +z），不顺着弯道就会被岸边挡住穿帮；
-         · 流速剖面 = 河心快、贴岸慢（spd ∝ 0.28→1.0 随水深）→ 河心条纹被拉长、岸边水纹迟缓；
-         · 双相位：两个相差半周期的相位各采一次、三角波权重混合（任一层复位瞬间权重为 0，不跳变）；
-         · 相位抖动：低频谱相位偏移让不同位置错开复位时刻，整条溪不会一起「呼吸」；
-         · 第二相位再错开 (0.37, 0.21) 个贴图，打散两层重合时的节拍感。
-       一个周期 CYCLE 秒内贴图最多漂 ~2 张贴图（TILE=64 单位），拉伸在可读范围内。 */
+    /* —— 顺流平流（v2.8.0 引入，v2.8.2 重构）：Vlachos 2010 双相位 flow-map 平流 / Max & Becker 1995 移动纹理。
+       ★ v2.8.1 的「油膜感」根因：贴图只有一个 64 单位平铺、顺流拉长 3~4 倍的粗尺度（一屏水面只截到贴图一小条），
+         再加 fCrest 亮度场把倒影乘以 0.62~1.40、水体乘 ±0.85 —— 整条溪变成大块平滑的蓝/奶油色涂抹 + 亮暗宽带，
+         反光还因扰动太大在「树影/天空」硬边之间来回跳，形成不规则奶油斑 → 像一层油。
+       v2.8.2：同样双相位平流，但拆成「粗 1× / 中 2.7× / 细 6.4×」三个频率叠出细碎水纹（不再是平滑大团），
+         总坡度降下来；fCrest 只保留很轻的明暗起伏（不再主导）；泡沫减薄减淡（薄薄一层随流走的碎沫，不是奶油笔触）。 */
     const float FCYC = 2.1, FTILE = 64.0;
     vec2 fdir = normalize(vTan + vec2(1e-4, 0.0));
-    float fspd = uFlowSpeed * mix(0.28, 1.0, smoothstep(0.04, 1.25, dep));
+    float fspd = uFlowSpeed * mix(0.30, 1.0, smoothstep(0.04, 1.25, dep));
     float jit = 0.5 + 0.5 * sin(vFlow.y * 1.9 + vFlow.x * 3.1 + 1.3) * sin(vFlow.y * 4.3 - vFlow.x * 2.3 + 0.4);
     float fph = t / FCYC + 0.55 * jit;
     float fp0 = fract(fph), fp1 = fract(fph + 0.5);
     float fw0 = 1.0 - abs(2.0 * fp0 - 1.0);
     float fadv = fspd * FCYC / FTILE;
-    vec4 fA = texture2D(tFlow, vFlow - fdir * fadv * (fp0 - 0.5));
-    vec4 fB = texture2D(tFlow, vFlow - fdir * fadv * (fp1 - 0.5) + vec2(0.37, 0.21));
-    vec2 rsl = mix(fA.rg, fB.rg, fw0) * 2.0 - 1.0;       // (横向, 顺流) 涟漪斜率
-    float ffoam = mix(fA.b, fB.b, fw0);                  // 顺流泡沫丝
-    float fmicro = mix(fA.a, fB.a, fw0);                 // 细碎微纹
-    float fStr = uStream * mix(0.55, 1.0, smoothstep(0.08, 1.0, dep)) * mix(0.30, 1.0, smoothstep(900.0, 120.0, vFogDepth));
+    vec2 off0 = -fdir * fadv * (fp0 - 0.5);
+    vec2 off1 = -fdir * fadv * (fp1 - 0.5) + vec2(0.37, 0.21);
+    vec2 qC = vFlow;
+    vec2 qM = vFlow * 2.7 + vec2(0.13, 0.41);
+    vec2 qF = vFlow * 6.4 + vec2(0.59, 0.07);
+    vec2 rC = mix(texture2D(tFlow, qC + off0).rg, texture2D(tFlow, qC + off1).rg, fw0) * 2.0 - 1.0;
+    vec4 mA = texture2D(tFlow, qM + off0 * 2.7), mB = texture2D(tFlow, qM + off1 * 2.7);
+    vec2 rM = mix(mA.rg, mB.rg, fw0) * 2.0 - 1.0;
+    vec2 rF = mix(texture2D(tFlow, qF + off0 * 6.4).rg, texture2D(tFlow, qF + off1 * 6.4).rg, fw0) * 2.0 - 1.0;
+    vec2 rsl = rC * 0.30 + rM * 0.42 + rF * 0.38;
+    float ffoam = mix(mA.b, mB.b, fw0);
+    float fmicro = mix(mA.a, mB.a, fw0);
+    float fStr = uStream * mix(0.30, 1.0, smoothstep(0.06, 1.0, dep)) * mix(0.35, 1.0, smoothstep(900.0, 120.0, vFogDepth));
     vec2 fside = vec2(-fdir.y, fdir.x);
-    // v2.8.1：顺流涟漪斜率放大到 0.42（旧 0.105 且贴图 rg 幅度只有 ±0.15，等于没有）；溪水里旧正弦波退到 0.42 权重让位给顺流纹理
-    vec2 slope = lslope * mix(1.0, 0.42, clamp(uStream, 0.0, 1.0))
-               + (fdir * rsl.y + fside * rsl.x) * (0.42 * fStr);
-    // 顺流的「波峰/波谷」亮度场：波峰（朝向下游一侧）亮、波谷暗 —— 同时调制水体与倒影，任何角度看都有一条条亮暗带往下游走
-    float fCrest = clamp(0.5 + rsl.y * 0.62 + rsl.x * 0.26 + (fmicro - 0.5) * 0.55, 0.0, 1.0);
+    vec2 slope = lslope * mix(1.0, 0.62, clamp(uStream, 0.0, 1.0))
+               + (fdir * rsl.y + fside * rsl.x) * (0.50 * fStr);
+    // 顺流波峰亮度场：多尺度混合后是细碎起伏（不再是宽亮带），只做很轻的明暗调味
+    float fCrest = clamp(0.5 + rsl.y * 0.55 + rsl.x * 0.20 + (fmicro - 0.5) * 0.45, 0.0, 1.0);
     vec3 n = normalize(vec3(slope.x, 1.0, slope.y));
     vec3 R = reflect(-V, n);
-    /* 倒影（v2.5.2）：环境立方体贴图 = 水面附近实拍的一圈场景（天空穹顶 / 云 / 晚霞 / 远山 / 岸边树线 / 路灯…），
-       R 被波法线扰动 → 倒影随波晃动；颜色与天空实时一致（同一帧渲染结果，走同一套后期）。
-       uEnvOn=0 时用解析近似（第一轮立方体面拍完前 / 设备不支持半浮点渲染目标）。 */
+    /* 倒影（v2.5.2）：环境立方体贴图 = 水面附近实拍的一圈场景（天空穹顶 / 云 / 晚霞 / 远山 / 岸边树线 / 路灯…）。
+       v2.8.2 重构：
+         · 水平扰动压缩到 0.80 → 反射不乱跳到树冠/天空的硬边，不再出现「奶油色斑块」；
+         · 第三采样朝上偏 0.22 并混入 0.22 解析天空梯度 → 柔化低分辨率方块贴图里深色树影与亮天的反差（像水面微糙把倒影打散）；
+         · fCrest 对倒影只剩 ±8% 的细碎闪动（旧版 ×0.62~1.40 是「油膜亮暗带」的元凶）。 */
     vec3 reflLin;
     if (uEnvOn > 0.5) {
-      vec3 Rd = normalize(vec3(R.x, max(R.y, 0.035), R.z));
-      // 三个方向轻度柔化（立方体分辨率低，正好接近波面打散的倒影）：新、旧倒影共用同一组方向与权重
-      vec3 Rd2 = normalize(Rd + vec3(slope.x, 0.0, slope.y) * 0.16);
-      vec3 Rd3 = normalize(Rd + vec3(0.035, 0.0, -0.022));
-      reflLin = textureCube(tEnv, Rd).rgb * 0.54 + textureCube(tEnv, Rd2).rgb * 0.30 + textureCube(tEnv, Rd3).rgb * 0.16;
-      reflLin *= mix(1.0, 0.62 + 0.78 * fCrest, uStream);   // 倒影叠顺流明暗带（溪水从远处看也能看出水在往下游淌）
-      /* 新旧倒影交叉淡入（uEnvBlend 0→1）。
-         ★ 旧倒影必须用「完全相同的 3 次采样与权重」：之前旧图只采 1 次 Rd，交换瞬间滤波方式一变，
-           即使 blend=0 画面也会突然变一下 —— 那就是「隔一会儿跳一次」的根因。
-         ★ smoothstep 缓动：起止速度为 0，淡入开始/结束都没有突兀的速度拐点。 */
+      vec3 Rd = normalize(vec3(R.x * 0.80, max(R.y, 0.06), R.z * 0.80));
+      vec3 Rd2 = normalize(Rd + vec3(slope.x, 0.0, slope.y) * 0.10);
+      vec3 Rd3 = normalize(Rd + vec3(0.0, 0.22, 0.0));
+      vec3 newR = textureCube(tEnv, Rd).rgb * 0.60 + textureCube(tEnv, Rd2).rgb * 0.24 + textureCube(tEnv, Rd3).rgb * 0.16;
       if (uEnvBlend < 0.999) {
-        vec3 oldR = textureCube(tEnvPrev, Rd).rgb * 0.54 + textureCube(tEnvPrev, Rd2).rgb * 0.30 + textureCube(tEnvPrev, Rd3).rgb * 0.16;
+        vec3 oldR = textureCube(tEnvPrev, Rd).rgb * 0.60 + textureCube(tEnvPrev, Rd2).rgb * 0.24 + textureCube(tEnvPrev, Rd3).rgb * 0.16;
         float w = uEnvBlend * uEnvBlend * (3.0 - 2.0 * uEnvBlend);
-        reflLin = mix(oldR, reflLin, w);
+        newR = mix(oldR, newR, w);
       }
+      vec3 skyLin = pow(mix(uSkyHor, uSkyTop, smoothstep(0.04, 0.62, clamp(R.y, 0.0, 1.0))), vec3(2.2));
+      reflLin = mix(newR, skyLin, 0.22);
+      reflLin *= mix(1.0, 0.92 + 0.16 * fCrest, uStream);
     } else {
       vec3 skyRef = mix(uSkyHor, uSkyTop, smoothstep(0.04, 0.62, clamp(R.y, 0.0, 1.0)));
       float az = atan(R.z, R.x);
@@ -484,48 +486,42 @@ const waterFrag = `
       refl = mix(refl, refl * vec3(0.60, 0.76, 0.62), bankK * 0.55);
       reflLin = pow(max(refl, 0.0), vec3(2.2));
     }
-    /* 菲涅耳：掠射角趋近全反、俯视主要看水体与浅水底；浅水区整体反光弱（看得到水底）。
-       v2.5.3：指数 5→4、底色 0.02→0.035 —— 纯物理 F0=0.02 在中角（30~55°）只有 3~5%，
-       窄河从岸上看多半是这个角度，倒影几乎看不出来；略提一点让倒影在中角也能读出来（仍远弱于掠射全反）。 */
+    /* 菲涅耳（Schlick）：掠射角趋近全反、俯视主要看水体与浅水底（旧版底数 0.11 太大，俯视也一片亮蓝倒影 → 像油面镜）。
+       指数 4.6、底数 0.028（近水 F0≈0.02，略提一点让中角仍读得出倒影）。 */
     float cosV = max(dot(n, V), 0.0);
-    float fres = clamp(0.11 + 0.89 * pow(1.0 - cosV, 3.2), 0.0, 1.0) * mix(0.35, 1.0, deepK);
+    float fres = clamp(0.028 + 0.94 * pow(1.0 - cosV, 4.6), 0.0, 1.0) * mix(0.55, 1.0, deepK);
     /* 水体本色随深度过渡：贴岸浅水偏亮偏暖（沙绿、半透出河床），中央深水偏沉偏暗 */
     float edge = min(vUv.x, 1.0 - vUv.x);
     float shallow = 1.0 - smoothstep(0.0, 0.24, edge);
-    // v2.5.3：浅水不再大量混入浅色 uLight（以前 (1-deepK)*0.58 让窄河大部分水面变成奶白蓝灰），
-    // 浅水改为「更透 + 只带一点水色」（主要靠 alpha 看到河床底）
-    vec3 body = mix(uCol, uLight, clamp((1.0 - deepK) * 0.20 + shallow * 0.08, 0.0, 0.9));
+    vec3 body = mix(uCol, uLight, clamp((1.0 - deepK) * 0.14 + shallow * 0.05, 0.0, 0.6));
+    body *= mix(1.06, 0.82, deepK);             // 越深越沉（水下吸收），不再整片发蓝发亮
     // 俯视也能看到水下的柔和明暗斑纹（交叉波乘积 → 斑块状），不至于是一整块平色
-    body += uLight * (0.5 + 0.5 * (a3 * a4 + a2 * a5)) * 0.055;
-    body += uLight * (0.5 + 0.5 * (a1 * a5 + a2 * a4)) * 0.030;
-    // 顺流带来的明暗带（与反射/高光一起往下游走）与细碎波光
-    body *= 1.0 + (fCrest - 0.5) * 0.85 * clamp(uStream, 0.0, 1.0);
-    body += uLight * ((fmicro - 0.5) * 0.10 + (fCrest - 0.5) * 0.10) * fStr;
+    body += uLight * (0.5 + 0.5 * (a3 * a4 + a2 * a5)) * 0.035;
+    body += uLight * (0.5 + 0.5 * (a1 * a5 + a2 * a4)) * 0.020;
+    // 顺流细碎明暗（幅度收小：旧版 ±0.85 造成整片亮暗宽带）
+    body *= 1.0 + (fCrest - 0.5) * 0.22 * clamp(uStream, 0.0, 1.0);
+    body += uLight * ((fmicro - 0.5) * 0.04 + (fCrest - 0.5) * 0.035) * fStr;
     vec3 colL = mix(pow(max(body, 0.0), vec3(2.2)), reflLin, fres);
     /* 太阳波光：锐利的小亮斑叠在倒影上（波峰闪动），比立方体分辨率能给出的亮斑高光更“闪” */
     float sunRef = max(dot(R, uSunDir), 0.0);
-    float glint = pow(sunRef, 200.0) * 1.7 + pow(sunRef, 40.0) * 0.055;
+    float glint = pow(sunRef, 200.0) * 1.5 + pow(sunRef, 40.0) * 0.045;
     float ripple = 0.62 + 0.38 * (a3 * a5 + a4 * a6);
-    colL += pow(max(uSunCol, 0.0), vec3(2.2)) * glint * ripple * uSunStr * 1.5;
-    /* 白沫（v2.8.0 全部改成顺流平流，泡沫跟着水一起走）：
-       · 岸边：贴岸浅水带被平流泡沫丝「啃」出断续白边（不再是一圈均匀光环）；
-       · 溪心：浅滩/急流处被拉长的白沫缕，沿流向漂（只在小溪等 uStream 高的水面出现）。 */
-    float bank = smoothstep(0.95, 0.10, dep);
-    float shoreFoam = bank * (0.30 + 0.70 * smoothstep(0.20, 0.62, ffoam));
-    // 溪心白沫缕（浅滩急流）：覆盖更宽、更白，随低频谱斑块断续出现
-    float rift = smoothstep(0.48, 0.84, ffoam) * smoothstep(0.10, 0.55, dep) * clamp(uStream, 0.0, 1.0)
-               * (0.50 + 0.50 * smoothstep(-0.30, 0.45, sin(vFlow.y * 1.3 + vFlow.x * 2.6 + 0.7)));
-    float foam = clamp(shoreFoam * 0.44 + rift * (0.58 + 0.30 * fmicro), 0.0, 0.66);   // 乘微纹把大块白沫打碎成泡沫质感
-    vec3 foamS = mix(uLight, uSunCol, 0.22) * 1.18;
-    foamS = max(foamS, vec3(0.16, 0.19, 0.22));          // 夜里也保留一点可读的月光白
+    colL += pow(max(uSunCol, 0.0), vec3(2.2)) * glint * ripple * uSunStr * 1.2;
+    /* 白沫（v2.8.2 重做）：只保留贴岸一条窄窄的断续薄沫（被平流泡沫丝啃出花边、跟着水走），
+       溪心不再撒「白色小逗号/花瓣」——之前那层漂在中间的白斑是油膜感/塑料感的第二大来源（仅次于亮暗宽带）。
+       泡沫色取受光水色，不加白下限；靠 0.18~0.30 的透明度轻轻叠一层。 */
+    float bank = smoothstep(0.42, 0.03, dep);
+    float shoreFoam = bank * (0.18 + 0.82 * smoothstep(0.46, 0.84, ffoam));
+    float foam = clamp(shoreFoam * (0.20 + 0.14 * fmicro), 0.0, 0.30);
+    vec3 foamS = mix(uLight, uSunCol, 0.16) * 0.92;
     colL = mix(colL, pow(max(foamS, 0.0), vec3(2.2)), foam);
     /* 雾：远处水面融进雾色（线性空间） */
     float f = smoothstep(uFogNear, uFogFar, vFogDepth);
     colL = mix(colL, pow(max(uFogColor, 0.0), vec3(2.2)), f);
     /* 水岸过渡：贴岸水深→0 处逐渐透明（透出水下湿沙 / 河床的暗色），水与岸不再是一条生硬的分界线；
        浅水整片也偏透（能看清河床的沙石/淤泥），只有深水才接近不透明 */
-    float aEdge = smoothstep(0.0, 1.05, dep + 0.12 * sin(px * 0.23 + pz * 0.19 - t * 1.0));
-    float aShallow = mix(0.30, 1.0, smoothstep(0.15, 3.4, dep));
+    float aEdge = smoothstep(0.0, 0.85, dep + 0.10 * sin(px * 0.23 + pz * 0.19 - t * 1.0));
+    float aShallow = mix(0.26, 1.0, smoothstep(0.12, 3.0, dep));
     gl_FragColor = vec4(colL, uOpacity * aEdge * aShallow);
   }`;
 

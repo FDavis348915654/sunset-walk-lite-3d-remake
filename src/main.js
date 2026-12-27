@@ -17,7 +17,7 @@ const BOOT = { t0: performance.now(), marks: [], firstFrame: 0, frames: 0 };
 const mark = (n) => { BOOT.marks.push([n, +(performance.now() - BOOT.t0).toFixed(1)]); };
 mark("module");
 const $ = (id) => document.getElementById(id);
-const VER = "v2.8.1";
+const VER = "v2.8.2";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -655,7 +655,7 @@ function render(dt) {
     ? { x: cam.x + topPan.x, gy: W.groundH(cam.x + topPan.x, cam.z + topPan.z), z: cam.z + topPan.z }
     : { x: cam.x, gy: camGroundY, z: cam.z };
 
-  const skyInfo = sky.update(activeCam.position, focus, clock, anim, curSky, scene.fog);
+  const skyInfo = sky.update(activeCam.position, focus, clock, anim, curSky, scene.fog, dt);
 
   // 地形走廊（沿 z 方向分段维护，前方覆盖到雾的尽头）
   terrain.update(cam.z, VIEW_AHEAD);
@@ -879,5 +879,5 @@ window.__walk = {
       scale: h.object.scale ? [h.object.scale.x, h.object.scale.y, h.object.scale.z].map((v) => Math.round(v)) : null
     }));
   },
-  net, sky, terrain, veg, life, peers, cam, scene, renderer, envRefl
+  net, sky, terrain, veg, life, peers, cam, scene, renderer, envRefl, audio
 };
