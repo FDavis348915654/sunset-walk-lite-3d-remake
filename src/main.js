@@ -11,7 +11,7 @@ import { createAudio } from "./audio.js";
 import { createNet, EMOTES } from "./net.js";
 
 const $ = (id) => document.getElementById(id);
-const VER = "v2.0.6";
+const VER = "v2.0.7";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -499,16 +499,16 @@ function update(dt) {
     if (hitWall && anim - edgeWarnT > 8) { edgeWarnT = anim; say("已经到世界边缘了，再往外走会被空气墙挡住。", 3.5); }
     if (moved > 1e-3) {
       distTotal += moved / W.SCALE; steps += moved / (0.78 * W.SCALE);
-      bobPhase += moved * 0.11;
-      if (anim - lastStep > 0.42) { lastStep = anim; audio.sfxStep(Math.abs(cam.x - W.pathX(cam.z)) < W.HALF + 0.5); }
+      bobPhase += moved * 0.086;   // 步频放缓：76 单位/秒 ≈ 1.04 个完整步态/秒（原来太快）
+      if (anim - lastStep > 0.46) { lastStep = anim; audio.sfxStep(Math.abs(cam.x - W.pathX(cam.z)) < W.HALF + 0.5); }
       if (Math.random() < 0.002) save();
     }
   }
-  walkAmt += ((moving ? spd : 0) - walkAmt) * Math.min(1, dt * 10);
+  walkAmt += ((moving ? spd : 0) - walkAmt) * Math.min(1, dt * 7);
   cs = Math.cos(cam.yaw); sn = Math.sin(cam.yaw);
   if (sitState !== "down" && sitState !== "up") eyeH = lerp(eyeH, eyeTarget, Math.min(1, dt * 4));
   camGroundY = W.groundH(cam.x, cam.z);
-  bobY = lerp(bobY, moving ? Math.sin(bobPhase) * 1.7 : 0, Math.min(1, dt * 10));
+  bobY = lerp(bobY, moving ? Math.sin(bobPhase) * 1.3 : 0, Math.min(1, dt * 8));
   if (sitting && sitState === "sit" && sitAuto && drag.id === null && sitBench && !topView) {
     let d = sitBench.a - cam.yaw; while (d > Math.PI) d -= TAU; while (d < -Math.PI) d += TAU;
     cam.yaw += d * Math.min(1, dt * 1.6);
@@ -612,7 +612,7 @@ function render(dt) {
     const sitV = sitting ? (sitState === "down" ? sitT : sitState === "up" ? sitT : 1) : 0;
     ownAvatar.group.position.set(cam.x, camGroundY, cam.z);
     ownAvatar.group.rotation.y = cam.yaw;
-    poseAvatar(ownAvatar, walkAmt, bobPhase * 3.2, sitV, anim);
+    poseAvatar(ownAvatar, walkAmt, bobPhase, sitV, anim);   // 与行走同频（去掉原来 ×3.2 的急促步频）
   }
 
   renderer.render(scene, activeCam);

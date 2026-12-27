@@ -96,7 +96,7 @@ export function createNet(hooks = {}) {
         if (lag > 0.4) { const k = Math.min(1, dt * 8); pr.dirx += (lx / lag - pr.dirx) * k; pr.dirz += (lz / lag - pr.dirz) * k; }
         const moving = !pr.s && pr.spd > 14;
         pr.walk += ((moving ? 1 : 0) - pr.walk) * Math.min(1, dt * 9);
-        pr.ph += dt * (moving ? 7 + Math.min(2.6, pr.spd * 0.028) : 1.8);
+        pr.ph += dt * (moving ? 5.4 + Math.min(1.3, pr.spd * 0.017) : 0.9);   // 与本地步频一致（~1Hz 的舒缓步态）
         if (now - pr.last > 15000) net.peers.delete(id);
       }
     }

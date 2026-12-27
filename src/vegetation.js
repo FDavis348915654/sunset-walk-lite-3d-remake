@@ -7,6 +7,7 @@ import * as THREE from "three";
 import {
   VEG, CG, CH, HALF, TAU, clamp, lerp, mix, groundH, pathX, getGenChunk, mulberry, PICKS, CREEK_HALF
 } from "./world.js";
+import { terrainSurfH } from "./terrain.js";
 
 /* ------------------------------ 小工具 ------------------------------ */
 const _tc = new THREE.Color();
@@ -407,7 +408,8 @@ export class Vegetation {
       const cell = getGenChunk(cx * 2 + i, cz * 2 + j);
       for (const o of cell.objs) {
         const lx = o.x - ox, lz = o.z - oz;
-        const gy = groundH(o.x, o.z);
+        // 用与地形网格一致的插值高度：远离道路的列间距很大，直接 groundH 会让坡上的植被浮空/陷地
+        const gy = terrainSurfH(o.x, o.z);
         const seed = o.seed || 0;
         switch (o.t) {
           case "tree": {

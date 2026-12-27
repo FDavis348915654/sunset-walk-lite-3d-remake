@@ -5,7 +5,7 @@
  * ========================================================================== */
 import * as THREE from "three";
 import {
-  HALF, CREEK_HALF, WATER_EDGE, TAU, clamp, mix, mulberry,
+  HALF, CREEK_HALF, WATER_EDGE, TAU, clamp, lerp, mix, mulberry,
   pathX, creekX, creekSurf, riverX, riverHalf, riverSurf, groundH, zoneAt2, flowerFieldAt2, shade, fogCol
 } from "./world.js";
 
@@ -35,6 +35,42 @@ function columnsAt(z, out) {
   // 极端情况下的兜底：保证升序（比如溪中心/河宽取极值时相邻列不交叉）
   for (let i = 1; i < n; i++) if (out[i] < out[i - 1] + 0.5) out[i] = out[i - 1] + 0.5;
   return n;
+}
+
+/* —— 与地形网格完全一致的表面高度（给植被/道具落地用） ——
+   地形是按列（columnsAt）× 纵向 8 单位一行 的三角网格；远离路/溪/河的列间距很大（最宽 ~150）。
+   在起伏或坡坎处，解析 groundH 与网格直线插值能差几到十几单位，直接拿 groundH 当 y 会让
+   植被悬空或陷地。这里复用同一 columnsAt 与同一三角剖分（对角线 A_{i+1}→B_i）做重心插值。 */
+const _surfA = new Float32Array(80), _surfB = new Float32Array(80);
+export function terrainSurfH(x, z) {
+  const z0 = Math.floor(z / SEC) * SEC;
+  let r = Math.floor((z - z0) / DZ);
+  if (r < 0) r = 0; else if (r > ROWS - 1) r = ROWS - 1;
+  const rowA = z0 + r * DZ, rowB = rowA + DZ;
+  const t = clamp((z - rowA) / DZ, 0, 1);
+  const pxA = pathX(rowA), pxB = pathX(rowB);
+  const n = columnsAt(rowA, _surfA);
+  columnsAt(rowB, _surfB);
+  // 沿 t 的列边（三角网格的实际边）：edge_i = lerp(xA_i, xB_i, t)
+  let i = 0;
+  while (i < n - 2 && lerp(pxA + _surfA[i + 1], pxB + _surfB[i + 1], t) < x) i++;
+  const xA0 = pxA + _surfA[i], xA1 = pxA + _surfA[i + 1];
+  const xB0 = pxB + _surfB[i], xB1 = pxB + _surfB[i + 1];
+  const hA0 = groundH(xA0, rowA), hA1 = groundH(xA1, rowA);
+  const hB0 = groundH(xB0, rowB), hB1 = groundH(xB1, rowB);
+  const xd = lerp(xA1, xB0, t);            // 对角线 A_{i+1} → B_i 在当前 z 的 x
+  if (x <= xd) {
+    // 左三角 A_i / A_{i+1} / B_i
+    const d = xA0 - xA1;
+    const alpha = d === 0 ? 0 : clamp((x - ((1 - t) * xA1 + t * xB0)) / d, 0, 1 - t);
+    const beta = 1 - t - alpha;
+    return alpha * hA0 + beta * hA1 + t * hB0;
+  }
+  // 右三角 A_{i+1} / B_i / B_{i+1}
+  const den = xB1 - xB0;
+  const delta = den === 0 ? 0 : clamp((x - ((1 - t) * xA1 + t * xB0)) / den, 0, t);
+  const gamma = t - delta;
+  return (1 - t) * hA1 + gamma * hB0 + delta * hB1;
 }
 
 const _c = new THREE.Color();

@@ -13,6 +13,8 @@ function lam(color, flat = false) {
 }
 const _ac = new THREE.Color();
 function colLin(r, g, b) { _ac.setRGB(clamp(r, 0, 255) / 255, clamp(g, 0, 255) / 255, clamp(b, 0, 255) / 255, THREE.SRGBColorSpace); return [_ac.r, _ac.g, _ac.b]; }
+const _hc = new THREE.Color();
+function hexLin(hex) { _hc.set(hex); return [_hc.r, _hc.g, _hc.b]; }
 function rrPath(g, x, y, w, h, r) {
   g.beginPath();
   g.moveTo(x + r, y); g.lineTo(x + w - r, y); g.quadraticCurveTo(x + w, y, x + w, y + r);
@@ -47,82 +49,235 @@ export function emoteTexture(e) {
 }
 
 /* ------------------------------ 人物小模型 ------------------------------ */
-/* Q 版比例（对齐原版 2D 小人的卡通比例），但面数提高、关节拆开：
-   - 躯干胶囊 24 段、头 28×20、头发 28×16、四肢胶囊 16 段、圆头鞋；
-   - 腰/大腿/小腿三段式：站立时腿占身高 1/4，走路时小腿自然屈膝，坐姿时大腿横放、小腿垂下；
-   - 领口 + 脖子把头和肩分开；正面有眼睛；头发后倾露脸。 */
-export function buildAvatar() {
-  const root = new THREE.Group();
-  const body = new THREE.Group(); root.add(body);
-  const mShirt = lam(0xe8886f), mCollar = lam(0xd6795f), mArm = lam(0xd2745e), mSkin = lam(0xf5d2ac), mHair = lam(0x5e4b3d);
-  const mPants = lam(0x46546e), mShoe = lam(0x3e362e), mEye = lam(0x33271f);
-  const addPart = (mesh, parent) => { mesh.castShadow = true; parent.add(mesh); return mesh; };
+/* 顶点色合批的低模小人（所有玩家共用同一套几何模板；每个小人 12 个刚体段 mesh）：
+   - 头：Lathe 头型 + 耳朵 / 眼白 + 虹膜 + 瞳孔 + 高光 / 眉毛 / 鼻 / 腮红 / 微笑；
+     头发：后倾发盖 + 侧分刘海四缕 + 鬓角 + 后颈发尾 + 头顶碎发；
+   - 珊瑚色连帽衫：立领（含内折）、堆在后颈的兜帽、抽绳和绳结、袋鼠兜、下摆/袖口收边；
+   - 蓝灰长裤 + 奶白底运动鞋（鞋头、鞋带、珊瑚色后跟）+ 长袖 + 手；
+   - 骨架：髋→膝→踝（脚掌单独关节）、肩→肘（前臂连手），支撑自然走路/坐姿。 */
+const AV = {
+  skin: 0xf3cfae, skinSh: 0xe6bd99, blush: 0xee9e89, lip: 0x99584c,
+  hair: 0x5a4436, hairDk: 0x49372c, brow: 0x4c392d,
+  white: 0xfff8f0, iris: 0x5a3f2c, pupil: 0x241a14, glint: 0xffffff,
+  hoodie: 0xe2866c, hoodieDk: 0xcb7058, hoodieLt: 0xea927a, hoodieLn: 0xb65f49,
+  cream: 0xfbf1e1, string: 0xf7ead6,
+  pants: 0x46546e, pantsDk: 0x3a475d,
+  shoe: 0x4c596b, sole: 0xf1ead9, accent: 0xe2866c
+};
+class Seg {
+  constructor() { this.p = []; this.n = []; this.c = []; }
+  add(geo, hex, pos = [0, 0, 0], rot = [0, 0, 0], scl = [1, 1, 1]) {
+    const g = geo.clone();
+    const _q = new THREE.Quaternion().setFromEuler(new THREE.Euler(rot[0], rot[1], rot[2]));
+    const _m = new THREE.Matrix4().compose(new THREE.Vector3(pos[0], pos[1], pos[2]), _q, new THREE.Vector3(scl[0], scl[1], scl[2]));
+    g.applyMatrix4(_m);
+    const ng = g.index ? g.toNonIndexed() : g;
+    const pa = ng.attributes.position.array, na = ng.attributes.normal.array, c = hexLin(hex);
+    for (let i = 0; i < pa.length; i += 3) {
+      this.p.push(pa[i], pa[i + 1], pa[i + 2]);
+      this.n.push(na[i], na[i + 1], na[i + 2]);
+      this.c.push(c[0], c[1], c[2]);
+    }
+    g.dispose(); if (ng !== g) ng.dispose();
+    return this;
+  }
+  build() {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(this.p, 3));
+    geo.setAttribute("normal", new THREE.Float32BufferAttribute(this.n, 3));
+    geo.setAttribute("color", new THREE.Float32BufferAttribute(this.c, 3));
+    geo.computeBoundingSphere();
+    return geo;
+  }
+}
+let _avMat = null, _avParts = null;
+function avatarMat() { if (!_avMat) _avMat = new THREE.MeshLambertMaterial({ vertexColors: true }); return _avMat; }
+const V2 = (r, y) => new THREE.Vector2(Math.max(0.001, r), y);
+function buildAvatarParts() {
+  const P = {};
+  const Sph = new THREE.SphereGeometry(1, 16, 12);
+  const SphLo = new THREE.SphereGeometry(1, 12, 9);
 
-  // 躯干：圆角胶囊（宽 16.4、高 26，前后压扁），下缘 y=13、肩顶 y=39.1
-  const torso = addPart(new THREE.Mesh(new THREE.CapsuleGeometry(8.2, 9.6, 8, 24), mShirt), body);
-  torso.position.y = 26; torso.scale.set(1, 1, 0.62);
-  // 圆领 + 脖子：让头和肩之间有清楚的过渡
-  const collar = addPart(new THREE.Mesh(new THREE.CylinderGeometry(4.5, 5.0, 1.8, 20), mCollar), body);
-  collar.position.y = 39.25;
-  const neck = addPart(new THREE.Mesh(new THREE.CylinderGeometry(3.0, 3.3, 3.6, 14), mSkin), body);
-  neck.position.y = 39.9;
-  // 头
-  const head = addPart(new THREE.Mesh(new THREE.SphereGeometry(8.0, 28, 20), mSkin), body);
-  head.position.y = 48.1; head.scale.set(1, 0.98, 0.97);
-  // 头发：圆顶盖住头顶 + 后脑勺，略向后倾，正面露脸
-  const hair = addPart(new THREE.Mesh(new THREE.SphereGeometry(8.42, 28, 16, 0, TAU, 0, Math.PI * 0.58), mHair), body);
-  hair.position.set(0, 48.35, -0.3); hair.rotation.x = -0.30;
-  // 眼睛（正面才有；回头/俯视/面对面时能看到脸）
-  for (const sgn of [-1, 1]) {
-    const eye = addPart(new THREE.Mesh(new THREE.SphereGeometry(0.95, 12, 8), mEye), body);
-    eye.position.set(sgn * 2.85, 48.35, 7.36); eye.scale.set(1, 1.3, 0.5); eye.castShadow = false;
+  /* —— 头（局部原点 = 头中心） —— */
+  {
+    const sb = new Seg();
+    const headProf = [[0,-8.3],[2.2,-8.05],[4.3,-7.5],[6.1,-6.1],[7.15,-4.2],[7.8,-1.8],[8.05,0.9],[7.9,3.6],[7.3,6.1],[5.9,7.8],[3.5,8.55],[0,8.85]]
+      .map((q) => V2(q[0], q[1]));
+    sb.add(new THREE.LatheGeometry(headProf, 28), AV.skin, [0, 0, 0], [0, 0, 0], [1, 1, 0.94]);
+    // 耳朵
+    for (const s of [-1, 1]) {
+      sb.add(Sph, AV.skinSh, [s * 7.82, 0.1, -0.2], [0, 0, 0], [0.95, 2.0, 1.25]);
+      sb.add(Sph, AV.skin, [s * 8.02, 0.15, 0.45], [0, 0, 0], [0.42, 0.95, 0.62]);
+    }
+    // 腮红 / 鼻子
+    for (const s of [-1, 1]) sb.add(Sph, AV.blush, [s * 4.85, -1.75, 6.55], [0, 0, 0], [1.45, 0.9, 0.32]);
+    sb.add(Sph, AV.skinSh, [0, -0.85, 7.7], [0, 0, 0], [0.95, 0.8, 0.85]);
+    // 眼睛：眼白 / 虹膜 / 瞳孔 / 高光 / 眉
+    for (const s of [-1, 1]) {
+      const ex = s * 3.05, ey = 0.85;
+      sb.add(Sph, AV.white, [ex, ey, 7.08], [0, 0, 0], [1.58, 1.86, 0.5]);
+      sb.add(Sph, AV.iris, [ex, ey - 0.03, 7.5], [0, 0, 0], [0.82, 1.06, 0.4]);
+      sb.add(Sph, AV.pupil, [ex, ey - 0.03, 7.68], [0, 0, 0], [0.46, 0.62, 0.3]);
+      sb.add(SphLo, AV.glint, [ex + 0.28, ey + 0.45, 7.86], [0, 0, 0], [0.26, 0.3, 0.18]);
+      sb.add(new THREE.CapsuleGeometry(0.2, 1.12, 3, 8), AV.brow, [ex, 2.72, 7.3], [0, 0, Math.PI / 2 - s * 0.10], [1, 1, 0.5]);
+    }
+    // 微笑（Torus 圆弧底部朝下）
+    const mArc = 1.95;
+    sb.add(new THREE.TorusGeometry(1.35, 0.27, 6, 14, mArc), AV.lip, [0, -3.2, 7.0], [0, 0, -Math.PI / 2 - mArc / 2], [1, 1, 0.8]);
+    // 头发：后倾发盖（露出脸）+ 后颈发尾 + 鬓角 + 侧分刘海 + 头顶碎发
+    sb.add(new THREE.SphereGeometry(9.2, 28, 18, 0, TAU, 0, Math.PI * 0.5), AV.hair, [0, 0.6, -0.25], [-0.30, 0, 0], [1.0, 1.0, 0.98]);
+    sb.add(Sph, AV.hairDk, [0, -4.6, -4.85], [0.25, 0, 0], [4.7, 3.4, 2.5]);
+    for (const s of [-1, 1]) sb.add(Sph, AV.hair, [s * 6.9, -0.9, 3.1], [0, 0, s * 0.15], [1.55, 3.2, 2.35]);
+    sb.add(Sph, AV.hair, [-3.8, 5.1, 5.7], [0.15, 0, -0.35], [3.0, 2.15, 2.15]);
+    sb.add(Sph, AV.hair, [-0.5, 5.5, 6.12], [0.12, 0, 0.28], [2.9, 2.0, 1.95]);
+    sb.add(Sph, AV.hair, [2.7, 5.2, 5.82], [0.1, 0, 0.5], [2.5, 1.85, 2.05]);
+    sb.add(Sph, AV.hair, [5.2, 4.55, 4.7], [0, 0, 0.55], [1.65, 1.65, 1.8]);
+    // 头顶发量（盖住发盖与头型之间的空隙，避免露头皮）
+    sb.add(Sph, AV.hair, [0, 6.75, 0.25], [0, 0, 0], [7.9, 2.7, 6.4]);
+    sb.add(Sph, AV.hair, [0.9, 9.25, -0.7], [0, 0, 0.5], [2.0, 0.9, 1.6]);
+    P.head = sb.build();
   }
-  // 手臂：肩在 y≈35.4，自然垂到胯侧（上袖 + 圆手）
-  const armGeo = new THREE.CapsuleGeometry(2.45, 8.2, 6, 16);
-  const handGeo = new THREE.SphereGeometry(2.45, 14, 10);
-  const arms = [];
-  for (const sgn of [-1, 1]) {
-    const g = new THREE.Group(); g.position.set(sgn * 9.5, 35.4, 0); body.add(g);
-    const arm = addPart(new THREE.Mesh(armGeo, mArm), g); arm.position.y = -6.4;
-    const hand = addPart(new THREE.Mesh(handGeo, mSkin), g); hand.position.y = -12.8;
-    arms.push(g);
+
+  /* —— 躯干（连帽衫 + 颈部 + 兜帽 + 抽绳 + 袋鼠兜） —— */
+  {
+    const sb = new Seg();
+    const bodyProf = [[6.9,15.2],[7.35,15.8],[7.05,18.0],[6.72,22.0],[6.9,26.5],[7.5,31.0],[7.45,34.6],[6.75,37.0],[5.35,38.7],[3.9,39.4],[3.1,39.7]]
+      .map((q) => V2(q[0], q[1]));
+    sb.add(new THREE.LatheGeometry(bodyProf, 24), AV.hoodie, [0, 0, 0], [0, 0, 0], [1, 1, 0.66]);
+    const hemProf = [[7.3,15.12],[7.55,15.6],[7.26,16.45],[7.0,16.3]].map((q) => V2(q[0], q[1]));
+    sb.add(new THREE.LatheGeometry(hemProf, 24), AV.hoodieDk, [0, 0, 0], [0, 0, 0], [1, 1, 0.66]);
+    // 裤腰/胯（填住两腿之间，被下摆遮住大半）
+    sb.add(Sph, AV.pants, [0, 16.55, 0], [0, 0, 0], [5.6, 2.75, 4.1]);
+    // 脖子
+    sb.add(new THREE.CylinderGeometry(2.55, 2.95, 4.8, 16), AV.skin, [0, 41.5, 0.2], [0, 0, 0], [1, 1, 1]);
+    // 立领（外侧翻起 + 内折）
+    const colProf = [[3.4,38.5],[4.45,38.8],[4.65,39.65],[4.05,40.4],[3.35,40.15],[3.05,39.75],[3.1,38.9]].map((q) => V2(q[0], q[1]));
+    sb.add(new THREE.LatheGeometry(colProf, 22), AV.hoodieDk, [0, 0, 0], [0, 0, 0], [1, 1, 0.72]);
+    // 兜帽堆在后颈
+    sb.add(Sph, 0xc06650, [0, 36.9, -4.55], [-0.34, 0, 0], [5.6, 2.85, 2.85]);
+    sb.add(Sph, AV.hoodieLt, [0, 38.0, -3.45], [-0.24, 0, 0], [3.7, 1.35, 1.55]);
+    // 抽绳 + 绳结
+    for (const s of [-1, 1]) {
+      sb.add(new THREE.CapsuleGeometry(0.19, 3.9, 3, 8), AV.string, [s * 1.35, 34.35, 4.55], [0.1, 0, s * 0.05], [1, 1, 1]);
+      sb.add(SphLo, AV.string, [s * 1.5, 32.25, 4.62], [0, 0, 0], [0.4, 0.4, 0.4]);
+    }
+    // 袋鼠兜 + 两道斜插袋口
+    sb.add(Sph, AV.hoodieDk, [0, 22.6, 4.0], [0, 0, 0], [4.85, 2.9, 1.05]);
+    for (const s of [-1, 1]) sb.add(new THREE.BoxGeometry(0.32, 3.0, 0.3), AV.hoodieLn, [s * 3.3, 22.6, 4.72], [0, 0, s * 0.5], [1, 1, 1]);
+    P.torso = sb.build();
   }
-  // 腿：髋(大腿) → 膝(小腿) 两段关节，圆头鞋；站立时脚底刚好落在地面
-  const thighGeo = new THREE.CapsuleGeometry(3.05, 2.6, 5, 16);
-  const shinGeo = new THREE.CapsuleGeometry(2.85, 4.6, 5, 16);
-  const shoeGeo = new THREE.SphereGeometry(3.1, 16, 12);
-  const legs = [], shins = [];
-  for (const sgn of [-1, 1]) {
-    const hip = new THREE.Group(); hip.position.set(sgn * 4.4, 15.6, 0); body.add(hip);
-    const thigh = addPart(new THREE.Mesh(thighGeo, mPants), hip); thigh.position.y = -3.3;
-    const shin = new THREE.Group(); shin.position.set(0, -6.6, 0); hip.add(shin);
-    const calf = addPart(new THREE.Mesh(shinGeo, mPants), shin); calf.position.y = -3.5;
-    const shoe = addPart(new THREE.Mesh(shoeGeo, mShoe), shin);
-    shoe.position.set(0, -7.1, 1.35); shoe.scale.set(1.05, 0.62, 1.6);
-    legs.push(hip); shins.push(shin);
+
+  /* —— 上臂 / 前臂+手 —— */
+  {
+    const su = new Seg();
+    su.add(new THREE.CapsuleGeometry(2.45, 2.2, 5, 16), AV.hoodie, [0, -2.95, 0], [0, 0, 0], [1, 1, 1]);
+    P.upperArm = su.build();
+    const sf = new Seg();
+    sf.add(new THREE.CapsuleGeometry(2.08, 2.4, 5, 16), AV.hoodie, [0, -2.95, 0], [0, 0, 0], [1, 1, 1]);
+    sf.add(new THREE.CylinderGeometry(2.18, 2.05, 1.15, 16), AV.hoodieDk, [0, -5.72, 0], [0, 0, 0], [1, 1, 1]);
+    sf.add(Sph, AV.skin, [0, -7.15, 0.15], [0, 0, 0], [1.95, 2.3, 2.4]);
+    P.foreArm = sf.build();
   }
-  return { group: root, body, torso, head, hair, armL: arms[0], armR: arms[1], legL: legs[0], legR: legs[1], shinL: shins[0], shinR: shins[1] };
+
+  /* —— 大腿 / 小腿+裤脚 / 运动鞋 —— */
+  {
+    const st = new Seg();
+    st.add(new THREE.CapsuleGeometry(3.12, 1.55, 5, 16), AV.pants, [0, -3.42, 0], [0, 0, 0], [1, 1, 1]);
+    P.thigh = st.build();
+    const ss = new Seg();
+    ss.add(new THREE.CapsuleGeometry(2.85, 2.0, 5, 16), AV.pants, [0, -3.45, 0], [0, 0, 0], [1, 1, 1]);
+    ss.add(new THREE.CylinderGeometry(2.92, 2.8, 0.95, 16), AV.pantsDk, [0, -6.62, 0], [0, 0, 0], [1, 1, 1]);
+    P.shin = ss.build();
+    const sf = new Seg();
+    sf.add(new THREE.BoxGeometry(5.9, 1.35, 10.6), AV.sole, [0, -2.02, 1.7], [0, 0, 0], [1, 1, 1]);
+    sf.add(Sph, AV.shoe, [0, -0.62, 1.25], [0, 0, 0], [2.92, 1.9, 4.85]);
+    sf.add(Sph, AV.sole, [0, -1.22, 4.15], [0, 0, 0], [2.62, 1.35, 2.1]);
+    sf.add(new THREE.BoxGeometry(1.5, 1.5, 0.6), AV.accent, [0, -0.42, -3.32], [0, 0, 0], [1, 1, 1]);
+    for (const zz of [1.0, 2.25]) sf.add(new THREE.BoxGeometry(2.35, 0.32, 0.62), AV.cream, [0, 0.66, zz], [-0.18, 0, 0], [1, 1, 1]);
+    P.foot = sf.build();
+  }
+  return P;
 }
 
-/** walk: 0..1 行走权重；phase: 步频相位；sitV: 0..1 坐姿过渡；time: 呼吸 */
+export function buildAvatar() {
+  if (!_avParts) _avParts = buildAvatarParts();
+  const P = _avParts, mat = avatarMat();
+  const root = new THREE.Group();
+  const body = new THREE.Group(); root.add(body);
+  const mk = (geo) => { const m = new THREE.Mesh(geo, mat); m.castShadow = true; return m; };
+  const torso = mk(P.torso); body.add(torso);
+  // 头组：绕头心（供走路轻微反向点头 / 待机东张西望）
+  const head = new THREE.Group(); head.position.set(0, 48.2, 0); body.add(head);
+  const headMesh = mk(P.head); head.add(headMesh);
+  // 手臂：肩 → 肘（前臂连手）
+  const arms = [], elbows = [];
+  for (const s of [-1, 1]) {
+    const sh = new THREE.Group(); sh.position.set(s * 8.6, 36.2, 0); body.add(sh);
+    sh.add(mk(P.upperArm));
+    const el = new THREE.Group(); el.position.set(0, -6.35, 0); sh.add(el);
+    el.add(mk(P.foreArm));
+    arms.push(sh); elbows.push(el);
+  }
+  // 腿：髋 → 膝 → 踝（脚掌单独关节）
+  const legs = [], shins = [], feet = [];
+  for (const s of [-1, 1]) {
+    const hip = new THREE.Group(); hip.position.set(s * 4.45, 17.2, 0); body.add(hip);
+    hip.add(mk(P.thigh));
+    const sh = new THREE.Group(); sh.position.set(0, -7.2, 0); hip.add(sh);
+    sh.add(mk(P.shin));
+    const ft = new THREE.Group(); ft.position.set(0, -7.3, 0); sh.add(ft);
+    ft.add(mk(P.foot));
+    legs.push(hip); shins.push(sh); feet.push(ft);
+  }
+  return {
+    group: root, body, torso, head, headMesh,
+    armL: arms[0], armR: arms[1], elbowL: elbows[0], elbowR: elbows[1],
+    legL: legs[0], legR: legs[1], shinL: shins[0], shinR: shins[1], footL: feet[0], footR: feet[1]
+  };
+}
+
+/** 自然散步姿态。
+ *  walk: 0..1 行走权重；phase: 步频相位（每 2π 一个完整左右步，建议 ≈1Hz 即 6.3 rad/s）；
+ *  sitV: 0..1 坐姿过渡；time: 呼吸/待机时间 */
 export function poseAvatar(av, walk, phase, sitV, time) {
-  const sL = Math.sin(phase) * 0.66 * walk, sR = -sL;
-  // 走路：大腿前后摆，后摆那一条小腿顺势屈膝
-  const kneeL = Math.max(0, -Math.sin(phase + 0.5)) * 0.8 * walk;
-  const kneeR = Math.max(0, Math.sin(phase + 0.5)) * 0.8 * walk;
-  // 坐姿：大腿抬平前伸（-1.48），小腿相对大腿弯回垂下（+1.34）→ 膝盖屈起来坐在椅面上
-  av.legL.rotation.x = lerp(sL, -1.48, sitV);
-  av.legR.rotation.x = lerp(sR, -1.48, sitV);
-  av.shinL.rotation.x = lerp(kneeL, 1.34, sitV);
-  av.shinR.rotation.x = lerp(kneeR, 1.34, sitV);
-  av.armL.rotation.x = lerp(-sL * 0.85, -0.62, sitV);
-  av.armR.rotation.x = lerp(-sR * 0.85, -0.62, sitV);
-  av.armL.rotation.z = lerp(-0.07, 0.26, sitV);     // 坐着时双臂自然内收、手搭在腿上
-  av.armR.rotation.z = lerp(0.07, -0.26, sitV);
-  const bob = Math.abs(Math.sin(phase)) * 1.4 * walk + Math.sin(time * 1.6) * 0.3 * (1 - walk) * (1 - sitV);
-  // 坐姿：躯干下缘 y=13、椅面顶 y=14 → 整体抬高 1 坐实在椅面上
-  av.body.position.y = bob + 1.0 * sitV;
-  av.body.rotation.x = 0.028 * walk + 0.05 * sitV;
+  const w = clamp(walk, 0, 1);
+  const sv = sitV * sitV * (3 - 2 * sitV);
+  const p = phase;
+  /* 腿：步幅放松（0.46 rad），支撑相几乎伸直、摆动相屈膝；落地下沉少、不赶路 */
+  const stride = 0.46 * w;
+  const legL = -Math.sin(p) * stride, legR = Math.sin(p) * stride;
+  const bendL = Math.pow(Math.max(0, Math.cos(p)), 1.6) * 0.9 * w;
+  const bendR = Math.pow(Math.max(0, -Math.cos(p)), 1.6) * 0.9 * w;
+  const softKnee = 0.035 * w;
+  const HIP_SIT = -1.48, KNEE_SIT = 1.34;
+  av.legL.rotation.x = lerp(legL, HIP_SIT, sv);
+  av.legR.rotation.x = lerp(legR, HIP_SIT, sv);
+  av.shinL.rotation.x = lerp(bendL + softKnee, KNEE_SIT, sv);
+  av.shinR.rotation.x = lerp(bendR + softKnee, KNEE_SIT, sv);
+  /* 脚掌：支撑相贴地、蹬地时脚尖略下压、坐着放平 */
+  const footWalkL = clamp(-(legL + bendL + softKnee) * 0.8, -0.42, 0.42);
+  const footWalkR = clamp(-(legR + bendR + softKnee) * 0.8, -0.42, 0.42);
+  av.footL.rotation.x = lerp(footWalkL, 0.14, sv);
+  av.footR.rotation.x = lerp(footWalkR, 0.14, sv);
+  /* 手臂：与同侧腿反向摆（左腿前 → 左臂后），肘部放松微屈、前摆时屈得多一点 */
+  const swing = 0.34 * w;
+  av.armL.rotation.x = lerp(Math.sin(p) * swing, -0.34, sv);
+  av.armR.rotation.x = lerp(-Math.sin(p) * swing, -0.34, sv);
+  av.armL.rotation.z = lerp(-0.09, 0.13, sv);
+  av.armR.rotation.z = lerp(0.09, -0.13, sv);
+  av.elbowL.rotation.x = lerp(-0.19 - 0.26 * Math.max(0, -Math.sin(p)) * w, -0.82, sv);
+  av.elbowR.rotation.x = lerp(-0.19 - 0.26 * Math.max(0, Math.sin(p)) * w, -0.82, sv);
+  /* 躯干：支撑中点略高、双脚着地略低；肩胯轻扭 + 头反向稳一稳；待机呼吸 */
+  const breathe = Math.sin(time * 1.5) * 0.22 * (1 - w) * (1 - sv);
+  const bob = (0.72 * Math.cos(2 * p) + 0.10) * w * (1 - sv);
+  av.body.position.y = bob + breathe;
+  av.body.rotation.x = 0.032 * w * (1 - sv) + 0.02 * sv;
+  av.body.rotation.z = Math.sin(p) * 0.026 * w * (1 - sv);
+  av.body.rotation.y = -Math.sin(p) * 0.05 * w * (1 - sv);
+  if (av.head) {
+    av.head.rotation.y = Math.sin(p) * 0.042 * w * (1 - sv) + Math.sin(time * 0.42) * 0.045 * (1 - w) * (1 - sv);
+    av.head.rotation.x = -Math.sin(2 * p) * 0.014 * w + Math.sin(time * 1.5) * 0.010 * (1 - w) * (1 - sv);
+  }
 }
 
 /* ------------------------------ 联机伙伴视图 ------------------------------ */
@@ -172,7 +327,7 @@ export class PeerViews {
       v.av.group.rotation.y = v.yaw;
       v.sitV = pr.sitV || 0;
       poseAvatar(v.av, pr.walk || 0, pr.ph || 0, v.sitV, time);
-      const headY = 64.2 - 1.2 * v.sitV;   // 发顶：站姿 ~56.8、坐姿 ~57.8
+      const headY = 64.4 - 0.3 * v.sitV;   // 新模型发顶 ~57.2（坐姿髋高 17.2 直接落在椅面 14 上）
       v.label.position.set(0, headY, 0);
 
       // 表情气泡
