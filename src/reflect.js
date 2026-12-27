@@ -1,36 +1,43 @@
 /* ============================================================================
- * reflect.js — 水面环境倒影（v2.5.2）
- * 在水面附近放一台 90° 透视相机，把场景（天空穹顶 + 云 + 晚霞 + 远山 + 岸边树线/路灯…）
- * 渲染进一张低分辨率立方体贴图（128²，线性 HDR HalfFloat），水面片元按反射方向采样它做倒影：
- *   · 倒影就是「同一帧、同一套灯光与颜色」的实景 → 水面颜色自然跟天空一致（暮色偏紫、夜色偏暗）；
- *   · 倒影直接走 post 统一色调映射，亮度/色相与天上看到的天空、岸边树一模一样；
+ * reflect.js — 水面环境倒影（v2.5.2 引入，v2.5.3 修正朝向与拍摄点）
+ * 在最近水体的水面上方放一台 three 的 CubeCamera（6 个面子相机，fov=-90 翻转投影 + WebGL 朝向约定，
+ * 与 three 的 envMap/background 采样严格配套——自己手摆相机会镜像/倒置），把场景（天空穹顶 + 云 + 晚霞 +
+ * 远山 + 岸边树线/路灯…）渲染进一张低分辨率立方体贴图（桌面 256² / 触屏 96²，线性 HalfFloat）。
+ * 水面片元按波法线扰动后的反射方向采样它做倒影：
+ *   · 倒影就是「同一帧、同一套灯光与颜色」的实景 → 水色自然跟天空一致（暮色偏紫粉、夜色偏暗），并走同一套后期；
  *   · 每帧最多渲染 1 个面（6 帧完成一轮），避免一次 +6 次场景绘制的卡顿；
  *   · 相机移动 > moveDist、天色变化 > clockDelta 或过 interval 秒才重拍（静止时零开销）；
- *   · 水面网格放在 layer 2（主相机也启用 layer 2），倒影相机只看 layer 0 → 倒影里不出现水面自己。
+ *   · 水面网格在 layer 2、草/花/蕨等小植被在 layer 3 → 倒影相机只看 layer 0，倒影里不出现水面自己。
  * ========================================================================== */
 import * as THREE from "three";
 
-const FACES = [
-  [[1, 0, 0], [0, -1, 0]], [[-1, 0, 0], [0, -1, 0]],
-  [[0, 1, 0], [0, 0, 1]], [[0, -1, 0], [0, 0, -1]],
-  [[0, 0, 1], [0, 1, 0]], [[0, 0, -1], [0, 1, 0]]
-];
+/* 六个面的相机直接用 three 的 CubeCamera 子相机（每面一台）：它们用 fov=-90 的翻转投影 + 各自的 up/lookAt
+   （WebGL 坐标系分支），与 three 的 envMap / scene.background 采样约定严格配套，自己手摆会镜像/倒置。 */
 
 export class EnvReflect {
   constructor(renderer, scene, { touch = false, hdr = true } = {}) {
     this.renderer = renderer; this.scene = scene;
     this.enabled = !!hdr;                       // 没有半浮点渲染目标（老设备）时退回解析近似
     this.size = touch ? 96 : 256;
-    this.moveDist2 = (touch ? 110 : 56) ** 2;   // 相机水平移动超过它才重拍
-    this.clockDelta = touch ? 0.035 : 0.015;    // 天色变化超过它才重拍（云漂 / 早晚变色）
-    this.interval = touch ? 5.0 : 2.8;          // 秒；最迟多久重拍一次（云在动）
-    this.rt = new THREE.WebGLCubeRenderTarget(this.size, {
+    this.moveDist2 = (touch ? 100 : 48) ** 2;   // 相机水平移动超过它才重拍
+    this.clockDelta = touch ? 0.03 : 0.012;     // 天色变化超过它才重拍（云漂 / 早晚变色）
+    this.interval = touch ? 4.5 : 1.5;          // 秒；最迟多久重拍一次（云在动、树在摇，短一点让新旧差异小）
+    this.blendDur = touch ? 0.7 : 0.5;          // 新倒影淡入时长（秒）：旧立方体 → 新立方体 交叉淡入，消除“每过几秒水面跳一下”
+    const mkRT = () => new THREE.WebGLCubeRenderTarget(this.size, {
       type: hdr ? THREE.HalfFloatType : THREE.UnsignedByteType,
       minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
       generateMipmaps: false, depthBuffer: true, stencilBuffer: false
     });
-    this.cam = new THREE.PerspectiveCamera(90, 1, 0.8, 9000);
-    this.cam.layers.set(0);                     // 只看 layer 0：水面（layer 2）不进倒影
+    // 双缓冲：水面采样的始终是“拍完整的” cur；新的一轮拍到 work 里，拍完再交换并交叉淡入。
+    // 这样既不会拍到一半时半新半旧（6 帧闪烁），也不会因风摆/云漂/位置变化而硬跳。
+    this.cur = mkRT(); this.work = mkRT();
+    this.prevTex = null;                        // 上一张（淡出中）；null = 无
+    this.curTex = this.cur.texture;
+    this.blend = 1;                             // 0 → 1：刚交换时 0（仍显示旧），到 1 用新
+    this.cubeCam = new THREE.CubeCamera(0.8, 9000, this.cur);
+    this.cubeCam.layers.set(0);                 // 只看 layer 0：水面（layer 2）与小植被（layer 3）不进倒影
+    this.cubeCam.coordinateSystem = renderer.coordinateSystem;
+    this.cubeCam.updateCoordinateSystem();      // 初始化 6 个面子相机的朝向（WebGL 约定）
     this.ready = false;                         // 第一轮 6 个面全部拍完才为 true
     this.capturing = false; this.face = 0;
     this.cx = 0; this.cy = 0; this.cz = 0;
@@ -38,13 +45,17 @@ export class EnvReflect {
     this.frames = 0;                            // 累计渲染的面数（调试用）
   }
 
-  /** 每帧调用：满足条件就开始（或继续）一轮重拍，本帧最多拍 1 个面。
-   *  x/z/y：拍摄点（放在离玩家最近的水面靠岸处、略高于水面——倒影高度才够真，
-   *  远处对岸的树线会正确地映进湖里；拍在玩家眼睛高度只能映出天空）；
-   *  clock：时刻；now：秒（anim） */
-  step(x, z, y, clock, now) {
+  /** 每帧调用：推进淡入；满足条件就开始（或继续）一轮重拍，本帧最多拍 1 个面。
+   *  x/z/y：拍摄点（放在河道中心上方——倒影高度才够真，远处对岸的树线会正确地映进湖里，
+   *  又不会被窄河两岸挡住地平线）；clock：时刻；now：秒（anim）；dt：秒（本帧） */
+  step(x, z, y, clock, now, dt) {
     if (!this.enabled) return;
+    if (this.blend < 1) {
+      this.blend = Math.min(1, this.blend + (dt > 0 ? dt : 0.016) / this.blendDur);
+      if (this.blend >= 1) { this.blend = 1; this.prevTex = null; }
+    }
     if (!this.capturing) {
+      if (this.blend < 1) return;               // 淡入中不开始新一轮（避免旧立方体被覆盖）
       const moved = (x - this.lx) ** 2 + (z - this.lz) ** 2 > this.moveDist2;
       const tChg = Math.abs(clock - this.lc) > this.clockDelta;
       const stale = now - this.lt > this.interval;
@@ -53,21 +64,26 @@ export class EnvReflect {
       this.lx = x; this.lz = z; this.lc = clock; this.lt = now;
       this.cx = x; this.cy = y; this.cz = z;
     }
-    const r = this.renderer, cam = this.cam, s = this.scene;
-    const f = FACES[this.face], d = f[0], up = f[1];
-    cam.position.set(this.cx, this.cy, this.cz);
-    cam.up.set(up[0], up[1], up[2]);
-    cam.lookAt(this.cx + d[0], this.cy + d[1], this.cz + d[2]);
-    cam.updateMatrixWorld();
+    const r = this.renderer, s = this.scene, cc = this.cubeCam;
+    cc.position.set(this.cx, this.cy, this.cz);
+    cc.updateMatrixWorld(true);                 // 把位置传给 6 个子相机
+    const cam = cc.children[this.face];
     const prevAuto = r.shadowMap.autoUpdate;
     r.shadowMap.autoUpdate = false;             // 复用主通道上一帧的阴影贴图，不为倒影重绘阴影
-    r.setRenderTarget(this.rt, this.face);
+    r.setRenderTarget(this.work, this.face);
     r.render(s, cam);
     r.setRenderTarget(null);
     r.shadowMap.autoUpdate = prevAuto;
     this.frames++;
-    if (++this.face >= 6) { this.capturing = false; this.face = 0; this.ready = true; }
+    if (++this.face >= 6) {
+      // 一轮拍完：交换缓冲；有旧图就交叉淡入（blend 0→1），第一轮直接启用
+      const old = this.cur; this.cur = this.work; this.work = old;
+      this.curTex = this.cur.texture;
+      if (this.ready) { this.prevTex = old.texture; this.blend = 0; }
+      this.capturing = false; this.face = 0; this.ready = true;
+    }
   }
 
-  get texture() { return this.rt.texture; }
+  /** 当前正在采样的立方体贴图（兼容旧接口） */
+  get texture() { return this.cur.texture; }
 }

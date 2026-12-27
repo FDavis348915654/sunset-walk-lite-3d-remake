@@ -276,7 +276,8 @@ const waterVert = `
 const waterFrag = `
   uniform vec3 uCol, uLight, uSkyTop, uSkyHor, uFogColor, uSunDir, uSunCol, uCamPos, uVegA, uVegB;
   uniform float uTime, uFogNear, uFogFar, uFlow, uOpacity, uSunStr, uWave, uEnvOn;
-  uniform samplerCube tEnv;
+  uniform samplerCube tEnv, tEnvPrev;
+  uniform float uEnvBlend;
   varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth;
   void main(){
     vec3 V = normalize(uCamPos - vWorld);
@@ -319,6 +320,11 @@ const waterFrag = `
       vec3 envB = textureCube(tEnv, normalize(Rd + vec3(slope.x, 0.0, slope.y) * 0.16)).rgb;
       vec3 envC = textureCube(tEnv, normalize(Rd + vec3(0.035, 0.0, -0.022))).rgb;
       reflLin = (envA * 0.54 + envB * 0.30 + envC * 0.16);
+      // 重拍完成后与上一张倒影交叉淡入（uEnvBlend 0→1，约 0.5 秒）：消除每过一会的“硬跳”
+      if (uEnvBlend < 0.999) {
+        vec3 envOld = textureCube(tEnvPrev, Rd).rgb;
+        reflLin = mix(envOld, reflLin, uEnvBlend);
+      }
     } else {
       vec3 skyRef = mix(uSkyHor, uSkyTop, smoothstep(0.04, 0.62, clamp(R.y, 0.0, 1.0)));
       float az = atan(R.z, R.x);
@@ -332,13 +338,17 @@ const waterFrag = `
       refl = mix(refl, refl * vec3(0.60, 0.76, 0.62), bankK * 0.55);
       reflLin = pow(max(refl, 0.0), vec3(2.2));
     }
-    /* 菲涅耳（物理形式）：掠射角反射趋近全反、俯视主要看水体与浅水底；浅水区整体反光弱（看得到水底） */
+    /* 菲涅耳：掠射角趋近全反、俯视主要看水体与浅水底；浅水区整体反光弱（看得到水底）。
+       v2.5.3：指数 5→4、底色 0.02→0.035 —— 纯物理 F0=0.02 在中角（30~55°）只有 3~5%，
+       窄河从岸上看多半是这个角度，倒影几乎看不出来；略提一点让倒影在中角也能读出来（仍远弱于掠射全反）。 */
     float cosV = max(dot(n, V), 0.0);
-    float fres = clamp(0.02 + 0.98 * pow(1.0 - cosV, 5.0), 0.0, 1.0) * mix(0.30, 1.0, deepK);
+    float fres = clamp(0.11 + 0.89 * pow(1.0 - cosV, 3.2), 0.0, 1.0) * mix(0.35, 1.0, deepK);
     /* 水体本色随深度过渡：贴岸浅水偏亮偏暖（沙绿、半透出河床），中央深水偏沉偏暗 */
     float edge = min(vUv.x, 1.0 - vUv.x);
     float shallow = 1.0 - smoothstep(0.0, 0.24, edge);
-    vec3 body = mix(uCol, uLight, clamp((1.0 - deepK) * 0.58 + shallow * 0.14, 0.0, 0.9));
+    // v2.5.3：浅水不再大量混入浅色 uLight（以前 (1-deepK)*0.58 让窄河大部分水面变成奶白蓝灰），
+    // 浅水改为「更透 + 只带一点水色」（主要靠 alpha 看到河床底）
+    vec3 body = mix(uCol, uLight, clamp((1.0 - deepK) * 0.20 + shallow * 0.08, 0.0, 0.9));
     // 俯视也能看到水下的柔和明暗斑纹（交叉波乘积 → 斑块状），不至于是一整块平色
     body += uLight * (0.5 + 0.5 * (a3 * a4 + a2 * a5)) * 0.055;
     body += uLight * (0.5 + 0.5 * (a1 * a5 + a2 * a4)) * 0.030;
@@ -351,9 +361,9 @@ const waterFrag = `
     /* 岸线：浅水处一圈随波轻拍的白色浪沫（按水深分布，沿水线断续起伏） */
     float lap = 0.5 + 0.5 * sin(pz * 0.115 - t * uFlow * 1.9 + sin(px * 0.09) * 2.2 + dep * 1.4)
               + 0.28 * sin(px * 0.21 + pz * 0.17 - t * 0.8);
-    float foam = smoothstep(1.45, 0.25, dep) * clamp(lap, 0.0, 1.25);
-    vec3 foamS = mix(uLight, uSunCol, 0.20) * 1.04;
-    colL = mix(colL, pow(max(foamS, 0.0), vec3(2.2)), clamp(foam * 0.40, 0.0, 0.52));
+    float foam = smoothstep(0.85, 0.12, dep) * clamp(lap, 0.0, 1.25);
+    vec3 foamS = mix(uLight, uSunCol, 0.22) * 1.02;
+    colL = mix(colL, pow(max(foamS, 0.0), vec3(2.2)), clamp(foam * 0.34, 0.0, 0.36));
     /* 雾：远处水面融进雾色（线性空间） */
     float f = smoothstep(uFogNear, uFogFar, vFogDepth);
     colL = mix(colL, pow(max(uFogColor, 0.0), vec3(2.2)), f);
@@ -392,7 +402,7 @@ export class TerrainSystem {
         uFogColor: { value: new THREE.Vector3(1, 1, 1) }, uTime: { value: 0 },
         uFogNear: { value: 130 }, uFogFar: { value: 1180 }, uFlow: { value: 34 }, uOpacity: { value: 0.9 }, uWave: { value: 1 },
         uVegA: { value: new THREE.Vector3(0.05, 0.11, 0.05) }, uVegB: { value: new THREE.Vector3(0.18, 0.19, 0.08) },
-        uEnvOn: { value: 0 }, tEnv: { value: null }   // 环境立方体贴图倒影（v2.5.2，见 reflect.js）
+        uEnvOn: { value: 0 }, tEnv: { value: null }, tEnvPrev: { value: null }, uEnvBlend: { value: 1 }   // 环境立方体贴图倒影（见 reflect.js）
       },
       vertexShader: waterVert, fragmentShader: waterFrag
     });
@@ -557,11 +567,20 @@ export class TerrainSystem {
     for (const k of this.sections.keys()) if (k < lo - 2 || k > hi + 2) this._removeSection(k);
   }
 
-  /** 绑定/启用环境立方体贴图倒影（v2.5.2）：tex 为 CubeTexture，on=false 时走解析近似 */
+  /** 绑定/启用环境立方体贴图倒影：tex 为 CubeTexture，on=false 时走解析近似 */
   setEnv(tex, on) {
     for (const m of [this.creekMat, this.riverMat]) {
       m.uniforms.tEnv.value = tex;
       m.uniforms.uEnvOn.value = on ? 1 : 0;
+    }
+  }
+
+  /** 新旧倒影交叉淡入：prevTex 为上一张（可为 null），blend 0→1 */
+  setEnvBlend(prevTex, blend) {
+    for (const m of [this.creekMat, this.riverMat]) {
+      const u = m.uniforms;
+      u.tEnvPrev.value = prevTex || u.tEnv.value;
+      u.uEnvBlend.value = prevTex ? blend : 1;
     }
   }
 
@@ -587,9 +606,9 @@ export class TerrainSystem {
       u.uVegA.value.copy(raw(mix(shade([50, 88, 58], sky.amb), sky.hor, 0.10)));
       u.uVegB.value.copy(raw(mix(shade([112, 120, 64], sky.amb), sky.hor, 0.16)));
     };
-    // 水体本色压掉“纯蓝”：溪偏青绿、河湖偏青灰蓝，主要靠反射（天空 + 植被）出颜色
-    set(this.creekMat, [76, 122, 120], [200, 218, 196], 0.22);
-    set(this.riverMat, [50, 92, 102], [188, 208, 194], 0.14);
+    // 水体本色（v2.5.3 再压暗、去蓝）：水色主要靠环境倒影与透出的河床来呈现，本体只是深青绿/深青灰
+    set(this.creekMat, [58, 96, 94], [160, 178, 160], 0.18);
+    set(this.riverMat, [40, 68, 70], [146, 164, 154], 0.12);
   }
 
   /** 供俯视点地图用的可拾取网格 */

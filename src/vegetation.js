@@ -15,6 +15,7 @@ const _tc = new THREE.Color();
 function colLin(r, g, b) { _tc.setRGB(clamp(r, 0, 255) / 255, clamp(g, 0, 255) / 255, clamp(b, 0, 255) / 255, THREE.SRGBColorSpace); return [_tc.r, _tc.g, _tc.b]; }
 function hexLin(hex) { _tc.set(hex); return [_tc.r, _tc.g, _tc.b]; }
 
+const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(0, 1, 0), _q1 = new THREE.Quaternion();
 class GeoBuilder {
   constructor() { this.p = []; this.n = []; this.c = []; }
   box(w, h, d, x, y, z, hex, rotZ = 0, rotY = 0, rotX = 0) {
@@ -32,6 +33,29 @@ class GeoBuilder {
     const p = ng.attributes.position.array, n = ng.attributes.normal.array;
     for (let i = 0; i < p.length; i += 3) { this.p.push(p[i], p[i + 1], p[i + 2]); this.n.push(n[i], n[i + 1], n[i + 2]); this.c.push(c[0], c[1], c[2]); }
     g.dispose(); if (ng !== g) ng.dispose(); return this;
+  }
+  /** 合入任意已有几何（先转非索引；flatShading 材质下面片由导数算平面法线 → 棱柱/球也保持低模刻面） */
+  addGeo(g, hex) {
+    const ng = g.index ? g.toNonIndexed() : g;
+    const c = Array.isArray(hex) ? colLin(hex[0], hex[1], hex[2]) : hexLin(hex);
+    const p = ng.attributes.position.array, n = ng.attributes.normal.array;
+    for (let i = 0; i < p.length; i += 3) { this.p.push(p[i], p[i + 1], p[i + 2]); this.n.push(n[i], n[i + 1], n[i + 2]); this.c.push(c[0], c[1], c[2]); }
+    g.dispose(); if (ng !== g) ng.dispose(); return this;
+  }
+  /** 竖直圆柱 / 圆锥台：上半径 rt、下半径 rb、高 h，中心 (x,y,z) */
+  cyl(rt, rb, h, x, y, z, hex, seg = 8) {
+    const g = new THREE.CylinderGeometry(rt, rb, h, seg, 1, false);
+    g.translate(x, y, z); return this.addGeo(g, hex);
+  }
+  /** 任意方向圆杆：两点之间，r0 起点半径 → r1 终点半径（路灯弯臂、椅腿斜撑用） */
+  rod(x0, y0, z0, x1, y1, z1, r0, r1, hex, seg = 7) {
+    const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0, len = Math.hypot(dx, dy, dz) || 1;
+    const g = new THREE.CylinderGeometry(r1, r0, len, seg, 1, false);
+    _v1.set(dx / len, dy / len, dz / len);
+    _q1.setFromUnitVectors(_v2, _v1);
+    g.applyQuaternion(_q1);
+    g.translate((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
+    return this.addGeo(g, hex);
   }
   build() {
     const geo = new THREE.BufferGeometry();
@@ -583,46 +607,75 @@ function createKit() {
   kit.geoFern = buildFernGeo();
   kit.geoRock = rockGeo();
 
-  /* —— 长椅（重新建模：本地 +z = 椅子正面/朝向路面，坐板顶 y=14 与人物坐高一致） ——
-     三块坐板条 + 三块靠背横板 + 两侧扶手 + 前腿(兼扶手前撑) + 后腿(兼靠背立柱) + 坐板下横撑，
-     金属腿架把扶手和靠背真的托住了，不再是悬空的盒子拼图。 */
+  /* —— 长椅（v2.5.5 重新建模：铁艺侧架 + 细木条坐板/靠背，本地 +z = 椅子正面/朝向路面） ——
+     坐板顶面仍为 y=14（与人物坐高一致），占地仍在 ±40×-15..10 内（选址平缓区不变）。
+     侧架：前腿微前倾 + 后腿兼靠背立柱（后倾 0.065 rad）+ 木扶手（带金属包头）+ 脚下垫片；
+     靠背 4 条薄板沿立柱后倾、坐板 5 条细板留缝，都比原来的 3 大块板更像真长椅。 */
   {
-    const B = [
-      // 坐板 3 条（顶面 y=14；总进深 19.6：-9.8..9.8，Q 版短腿坐上去小腿正好垂在椅面前缘）
-      [-40, 40, 8.4, 14, -9.8, -4.2, 0xb08052],
-      [-40, 40, 8.4, 14, -2.8, 2.8, 0xa8784a],
-      [-40, 40, 8.4, 14, 4.2, 9.8, 0xb08052],
-      // 靠背 3 条横板（z 负侧；正面 +z 朝路）
-      [-40, 40, 16.0, 21.6, -13.6, -10.0, 0x9e7046],
-      [-40, 40, 23.2, 28.6, -13.6, -10.0, 0xa8784c],
-      [-40.5, 40.5, 30.2, 37.4, -13.6, -10.0, 0x966a42],
-      // 两侧扶手（前端探出坐板一点当扶手头）
-      [-37, -30, 25.0, 29.0, -10.2, 10.2, 0x7a5a3c],
-      [30, 37, 25.0, 29.0, -10.2, 10.2, 0x7a5a3c],
-      // 前腿（金属，顶到扶手底 y=25）
-      [-37, -30, 0, 25.0, 4.6, 9.4, 0x5c605c],
-      [30, 37, 0, 25.0, 4.6, 9.4, 0x5c605c],
-      // 后腿 / 靠背立柱（金属，托住靠背横板与扶手后端）
-      [-37, -30, 0, 36.2, -13.8, -9.6, 0x54585a],
-      [30, 37, 0, 36.2, -13.8, -9.6, 0x54585a],
-      // 坐板下横撑
-      [-30.5, 30.5, 3.2, 6.6, -2.6, 0.6, 0x6e5238]
-    ];
+    const WOOD = { hi: 0xbb8c5a, mid: 0xab7a4b, lo: 0x99693d, dark: 0x845a36 };
+    const IRON = 0x3a4245, IRON_D = 0x2f3639, IRON_L = 0x4c565a;
+    const SX = 36.0, TILT = -0.0646;          // 后腿后倾斜率：z = -11.4 - 0.0646*y
     const gb = new GeoBuilder();
-    for (const [x0, x1, y0, y1, z0, z1, hex] of B) gb.box(x1 - x0, y1 - y0, z1 - z0, (x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2, hex);
+    for (const sx of [-1, 1]) {
+      const x = sx * SX;
+      // 前腿（略前倾）+ 脚垫
+      gb.rod(x, 0, 6.2, x, 25.3, 5.0, 2.0, 1.55, IRON, 6);
+      gb.cyl(2.4, 2.8, 1.5, x, 0.75, 6.2, IRON_D, 6);
+      // 后腿 / 靠背立柱（后倾）+ 脚垫
+      gb.rod(x, 0, -11.4, x, 35.6, -13.7, 2.05, 1.55, IRON, 6);
+      gb.cyl(2.5, 2.9, 1.5, x, 0.75, -11.4, IRON_D, 6);
+      // 坐板下侧撑（前腿→后腿）
+      gb.box(2.2, 2.4, 16.2, x, 11.3, -2.3, IRON);
+      // 木扶手（从扶手前端一直到后立柱）+ 前端金属包头
+      gb.box(4.4, 2.2, 24.2, x, 26.4, -1.3, WOOD.mid);
+      gb.box(4.6, 2.0, 2.2, x, 26.4, 11.0, IRON_L);
+      gb.box(2.2, 2.4, 2.2, x, 24.0, 9.6, IRON);     // 扶手前撑（前腿顶 → 扶手底）
+    }
+    // 坐板下横撑（中央木梁 + 前后各一根）
+    gb.box(70, 1.8, 2.4, 0, 10.4, -4.6, WOOD.dark);
+    gb.box(70, 1.8, 2.4, 0, 10.4, 4.2, WOOD.dark);
+    // 坐板 5 条（顶面 y=14；宽 78.5，前后缘约 -9.6..+9.0）
+    const seatZ = [-7.9, -4.1, -0.3, 3.5, 7.3];
+    for (let i = 0; i < 5; i++) gb.box(78.5, 1.8, 3.45, 0, 13.1, seatZ[i], i % 2 ? WOOD.mid : WOOD.hi);
+    // 靠背 4 条薄板（沿立柱后倾，贴在立柱正面 +z 侧）
+    for (let i = 0; i < 4; i++) {
+      const yc = 18.3 + i * 4.7;
+      const zc = -11.4 - 0.0646 * yc + 1.95;
+      gb.box(76, 3.0, 1.7, 0, yc, zc, i === 0 ? WOOD.lo : i === 3 ? WOOD.hi : WOOD.mid, 0, 0, TILT);
+    }
     kit.geoBench = gb.build();
   }
-  /* —— 路灯（灯臂朝本地 +x，按路侧旋转；灯头单独发光材质） —— */
+  /* —— 路灯（v2.5.5 重新建模：八角基座 + 八棱渐细灯杆 + 天鹅颈弯臂 + 倒扣灯罩 + 球泡灯芯；灯臂朝本地 +x） —— */
   {
+    const IRON = 0x2f3836, IRON_L = 0x3c4845, BRASS = 0x5a5446;
     const gb = new GeoBuilder();
-    gb.box(4.6, 198, 4.6, 0, 99, 0, 0x484f54);
-    gb.box(27, 4.2, 3.4, 12.5, 196.4, 0, 0x484f54);
-    gb.box(7, 5, 7, 0, 4, 0, 0x3e4448);
+    // 基座（略埋地 1 单位，斜坡上也稳）：八角台 + 收口 + 铜色箍环
+    gb.cyl(5.6, 7.6, 11.4, 0, 4.4, 0, IRON, 8);
+    gb.cyl(4.0, 5.9, 6.2, 0, 12.4, 0, IRON_L, 8);
+    gb.cyl(3.9, 3.9, 1.8, 0, 16.2, 0, BRASS, 8);
+    // 灯杆（下粗上细，八棱）+ 两道铜箍
+    gb.cyl(2.0, 3.05, 159, 0, 96.5, 0, IRON, 8);
+    gb.cyl(2.8, 2.8, 2.2, 0, 63, 0, BRASS, 8);
+    gb.cyl(2.35, 2.35, 2.0, 0, 139, 0, BRASS, 8);
+    gb.cyl(2.75, 2.05, 4.6, 0, 177.6, 0, IRON_L, 8);        // 杆顶收口
+    // 天鹅颈弯臂：从杆顶 (0,180) 向右上拱到 (26,190)
+    const P = [];
+    for (let i = 0; i <= 8; i++) { const t = i / 8, a2 = t * Math.PI * 0.5; P.push([26 * (1 - Math.cos(a2)), 180 + 10.2 * Math.sin(a2)]); }
+    for (let i = 0; i < P.length - 1; i++) {
+      const [x0, y0] = P[i], [x1, y1] = P[i + 1];
+      gb.rod(x0, y0, 0, x1, y1, 0, 1.95 - i * 0.07, 1.95 - (i + 1) * 0.07, IRON, 7);
+    }
+    // 吊杆 + 灯罩（倒扣锥形铁皮）+ 顶钮
+    gb.rod(26, 190.2, 0, 26, 185.4, 0, 1.5, 1.15, IRON_L, 7);
+    gb.cyl(2.2, 8.6, 7.4, 26, 181.6, 0, IRON, 10);
+    gb.cyl(2.6, 2.6, 1.4, 26, 185.9, 0, IRON_L, 8);
+    gb.cyl(1.0, 1.0, 2.0, 26, 187.6, 0, BRASS, 6);
     kit.geoLamp = gb.build();
-    const hg = new THREE.BoxGeometry(13, 4.6, 10); hg.translate(26, 192.6, 0);
+    // 发光灯芯（球泡，单独材质；灯罩内略露下缘）
+    const hg = new THREE.SphereGeometry(4.0, 10, 8); hg.scale(1, 1.16, 1); hg.translate(26, 176.6, 0);
     kit.geoLampHead = hg;
     kit.matLampHead = new THREE.MeshLambertMaterial({ color: 0xfaf0c8, emissive: 0xffd98a, emissiveIntensity: 0 });
-    kit.lampGlowTex = radialTex(128, [[0, "rgba(255,232,170,.95)"], [0.3, "rgba(255,214,140,.42)"], [0.62, "rgba(255,206,130,.12)"], [1, "rgba(255,200,120,0)"]]);
+    kit.lampGlowTex = radialTex(128, [[0, "rgba(255,236,182,.95)"], [0.16, "rgba(255,220,150,.52)"], [0.36, "rgba(255,204,126,.20)"], [0.62, "rgba(255,192,116,.07)"], [1, "rgba(255,180,100,0)"]]);
     kit.matLampGlow = new THREE.SpriteMaterial({ map: kit.lampGlowTex, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, fog: false });
     kit.matLampPool = new THREE.MeshBasicMaterial({ map: kit.lampGlowTex, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, fog: false, side: THREE.DoubleSide });
   }
@@ -1009,9 +1062,9 @@ export class Vegetation {
             g.rotation.y = dirW > 0 ? 0 : Math.PI;
             const pole = new THREE.Mesh(K.geoLamp, K.matProp); pole.castShadow = true;
             const head = new THREE.Mesh(K.geoLampHead, K.matLampHead);
-            const glow = new THREE.Sprite(K.matLampGlow); glow.position.set(26, 190, 0); glow.scale.setScalar(170);
+            const glow = new THREE.Sprite(K.matLampGlow); glow.position.set(26, 176.6, 0); glow.scale.setScalar(150);
             const pool = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), K.matLampPool);
-            pool.rotation.x = -Math.PI / 2; pool.position.set(26, 1.4, 0); pool.scale.setScalar(250);
+            pool.rotation.x = -Math.PI / 2; pool.position.set(26, 1.4, 0); pool.scale.setScalar(265);
             g.add(pole, head, glow, pool);
             grp.add(g);
             break;
@@ -1170,9 +1223,9 @@ export class Vegetation {
   /** 夜晚路灯亮度（0~1） */
   setLamp(level) {
     const K = this.kit;
-    K.matLampHead.emissiveIntensity = 0.15 + level * 1.6;
-    K.matLampGlow.opacity = level * 0.85;
-    K.matLampPool.opacity = level * 0.20;
+    K.matLampHead.emissiveIntensity = 0.10 + level * 2.1;
+    K.matLampGlow.opacity = level * 0.74;
+    K.matLampPool.opacity = level * 0.24;
   }
 }
 

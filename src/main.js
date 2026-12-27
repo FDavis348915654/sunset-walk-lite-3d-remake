@@ -17,7 +17,7 @@ const BOOT = { t0: performance.now(), marks: [], firstFrame: 0, frames: 0 };
 const mark = (n) => { BOOT.marks.push([n, +(performance.now() - BOOT.t0).toFixed(1)]); };
 mark("module");
 const $ = (id) => document.getElementById(id);
-const VER = "v2.5.2";
+const VER = "v2.5.5";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -688,10 +688,22 @@ function render(dt) {
     const zc = cam.z, rx = W.riverX(zc), rw = W.riverHalf(zc), cx = W.creekX(zc);
     const dR = Math.abs(cam.x - rx) - rw, dC = Math.abs(cam.x - cx) - W.CREEK_HALF;
     let ex, ey;
-    if (dR <= dC) { ex = rx + Math.sign(cam.x - rx || 1) * Math.max(0, rw - 14); ey = W.riverSurf(zc) + 4; }
-    else { ex = cx + Math.sign(cam.x - cx || 1) * Math.max(0, W.CREEK_HALF - 4); ey = W.creekSurf(zc) + 3; }
-    envRefl.step(ex, zc, ey, clock, anim);
-    if (envRefl.ready && !envOn) { envOn = true; terrain.setEnv(envRefl.texture, 1); }
+    if (dR <= dC) {
+      // 河道中心附近、水面之上 8~20（宽湖 8、窄河 20）：★ 拍得太低（水面+3）时人站在窄河的“槽”里，
+      // 两侧河岸比镜头还高，会把地平线方向的树线与晚霞全挡住 → 倒影只剩河岸土坡的灰色；
+      // 抬高到 20 后树线与天空能正常进入倒影，又不至于像眼睛高度那样把树影压扁。
+      ex = rx + (cam.x >= rx ? 1 : -1) * Math.min(Math.max(0, rw - 6), rw * 0.35);
+      ey = W.riverSurf(zc) + (rw > 70 ? 8 : 20);
+    } else {
+      ex = cx + (cam.x >= cx ? 1 : -1) * Math.min(Math.max(0, W.CREEK_HALF - 4), W.CREEK_HALF * 0.35);
+      ey = W.creekSurf(zc) + 12;
+    }
+    envRefl.step(ex, zc, ey, clock, anim, dt);
+    if (envRefl.ready) {
+      if (!envOn) envOn = true;
+      terrain.setEnv(envRefl.curTex, 1);
+      terrain.setEnvBlend(envRefl.prevTex, envRefl.blend);   // 新倒影淡入 / 淡入完成后清掉 prev
+    }
   }
   if (snapReq) { snapReq = false; snapNow(); }
 }
