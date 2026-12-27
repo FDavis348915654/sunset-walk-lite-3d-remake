@@ -2,7 +2,11 @@
 
 第一人称散步模拟器《走到日落》的 Three.js 重制版：沿着一条林间小路一直走，看太阳慢慢落到山后面。
 
-参考原版 `sunset-walk-lite`（v1.6.3，2D Canvas + 自研 WebGL 深度层）重制，**世界数学、地形、物件分布、文案、音频合成与联机协议全部沿用**，只是把画面换成真正的三维场景：山、水、树、车辙、长椅、路灯和影子都是 Three.js 实时渲染出来的。
+原版 [**sunset-walk-lite**](https://github.com/FDavis348915654/sunset-walk-lite)（同一作者，v1.6.3，单文件 2D Canvas + 自研 WebGL 深度层）是它的前身；本仓库把同一场日落重制成真正的三维场景：山、水、树、车辙、长椅、路灯和影子都是 Three.js 实时渲染出来的。**世界数学、地形、物件分布、文案、音频合成与联机协议全部沿用**，所以同一条 `z` 坐标上的路、溪、河、湖、长椅和小发现都与原版一一对应。
+
+- 在线试玩：<https://sunset-walk-three.app.workbuddy.host/?sharecode=ZAD6CJP7G4>
+- 原版（2D 单文件）：<https://github.com/FDavis348915654/sunset-walk-lite>
+- 本仓库（Three.js 重制）：<https://github.com/FDavis348915654/sunset-walk-lite-3d-remake>
 
 ![走到日落](docs/screenshots/01-road-sunset.png)
 
@@ -111,4 +115,4 @@ URL 参数也支持：`?z=1200&x=0&clock=0.58&top=1&room=test`（`x` 是相对�
 
 ## 许可
 
-MIT（与原项目一致）。世界规则、文案与联机协议来自原版 *走到日落 / sunset-walk-lite*，重制部分同样以 MIT 发布。
+MIT（与原项目一致）。世界规则、文案与联机协议来自同一作者的原版 [sunset-walk-lite](https://github.com/FDavis348915654/sunset-walk-lite)，重制部分同样以 MIT 发布。
