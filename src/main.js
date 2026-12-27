@@ -11,7 +11,7 @@ import { createAudio } from "./audio.js";
 import { createNet, EMOTES } from "./net.js";
 
 const $ = (id) => document.getElementById(id);
-const VER = "v2.0.7";
+const VER = "v2.1.1";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -590,11 +590,11 @@ function render(dt) {
     ? { x: cam.x + topPan.x, gy: W.groundH(cam.x + topPan.x, cam.z + topPan.z), z: cam.z + topPan.z }
     : { x: cam.x, gy: camGroundY, z: cam.z };
 
-  sky.update(activeCam.position, focus, clock, anim, curSky, scene.fog);
+  const skyInfo = sky.update(activeCam.position, focus, clock, anim, curSky, scene.fog);
 
   // 地形走廊（沿 z 方向分段维护）
   terrain.update(cam.z);
-  terrain.updateLook(curSky, anim, scene.fog.near, scene.fog.far);
+  terrain.updateLook(curSky, anim, scene.fog.near, scene.fog.far, activeCam.position, skyInfo);
 
   // 植被区块 / 路灯
   veg.update(cam.x, cam.z, anim);

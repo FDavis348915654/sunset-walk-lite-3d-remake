@@ -57,6 +57,7 @@ function birdsTex() {
 const FOCAL_REF = 560;
 function buildRidge(radius, baseAngle, ampAngle, freq, seed, segments) {
   const pos = new Float32Array((segments + 1) * 2 * 3);
+  const col = new Float32Array((segments + 1) * 2 * 3);
   const idx = [];
   for (let i = 0; i <= segments; i++) {
     const az = (i / segments) * TAU;
@@ -68,6 +69,9 @@ function buildRidge(radius, baseAngle, ampAngle, freq, seed, segments) {
     const o = i * 6;
     pos[o] = x; pos[o + 1] = top; pos[o + 2] = z;
     pos[o + 3] = x; pos[o + 4] = -radius * 0.22; pos[o + 5] = z;
+    // 山脊自上而下由亮到暗：顶点色跟材质色相乘，做出空气透视的层次
+    col[o] = 1; col[o + 1] = 1; col[o + 2] = 1;
+    col[o + 3] = 0.72; col[o + 4] = 0.70; col[o + 5] = 0.68;
     if (i < segments) {
       const a = i * 2, b = a + 1, c2 = a + 2, d = a + 3;
       idx.push(a, b, c2, b, d, c2);
@@ -75,6 +79,7 @@ function buildRidge(radius, baseAngle, ampAngle, freq, seed, segments) {
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
   geo.setIndex(idx);
   return geo;
 }
@@ -93,7 +98,9 @@ export class SkySystem {
       uniforms: {
         uTop: { value: rawRGB(now.top) }, uMid: { value: rawRGB(now.mid) }, uHor: { value: rawRGB(now.hor) },
         uSunDir: { value: new THREE.Vector3(0, 0.2, 1) }, uSunCol: { value: new THREE.Vector3(1, 0.7, 0.4) },
-        uGlow: { value: 0.4 }, uBand: { value: 0.3 }, uFog: { value: new THREE.Vector3(0.8, 0.78, 0.7) }
+        uGlow: { value: 0.4 }, uBand: { value: 0.3 }, uFog: { value: new THREE.Vector3(0.8, 0.78, 0.7) },
+        uTime: { value: 0 }, uCloudCover: { value: 0.42 }, uCloudAlpha: { value: 0.82 },
+        uCloudLit: { value: new THREE.Vector3(0.95, 0.93, 0.9) }, uCloudDark: { value: new THREE.Vector3(0.45, 0.5, 0.62) }
       },
       vertexShader: `
         varying vec3 vDir;
@@ -104,22 +111,62 @@ export class SkySystem {
           gl_Position.z = gl_Position.w; // 永远贴在最远处
         }`,
       fragmentShader: `
-        uniform vec3 uTop, uMid, uHor, uSunDir, uSunCol, uFog;
-        uniform float uGlow, uBand;
+        uniform vec3 uTop, uMid, uHor, uSunDir, uSunCol, uFog, uCloudLit, uCloudDark;
+        uniform float uGlow, uBand, uTime, uCloudCover, uCloudAlpha;
         varying vec3 vDir;
+        float hash21(vec2 p){ p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 34.56); return fract(p.x * p.y); }
+        float vnoise(vec2 p){
+          vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i), b = hash21(i + vec2(1.0, 0.0)), c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+        float fbm3(vec2 p){
+          float v = 0.0, a = 0.5;
+          for (int i = 0; i < 3; i++) { v += a * vnoise(p); p = p * 2.07 + vec2(13.7, 7.1); a *= 0.5; }
+          return v / 0.875;
+        }
+        float fbm2(vec2 p){ return 0.667 * vnoise(p) + 0.333 * vnoise(p * 2.11 + vec2(5.2, 1.7)); }
         void main(){
           vec3 d = normalize(vDir);
           float h = d.y;
           vec3 col = mix(uHor, uMid, smoothstep(-0.02, 0.26, h));
-          col = mix(col, uTop, smoothstep(0.18, 0.72, h));
+          col = mix(col, uTop, smoothstep(0.16, 0.74, h));
           float sd = max(dot(d, uSunDir), 0.0);
           // 贴地平线的暖色霞光带
-          float band = pow(sd, 2.6) * (1.0 - smoothstep(0.0, 0.26, abs(h - 0.03))) * uBand;
-          col += uSunCol * band * 0.46;
+          float band = pow(sd, 2.4) * (1.0 - smoothstep(0.0, 0.30, abs(h - 0.025))) * uBand;
+          col += uSunCol * band * 0.52;
           // 太阳周围的柔和散射
-          col += uSunCol * (pow(sd, 12.0) * 0.10 + pow(sd, 90.0) * 0.30) * uGlow;
+          col += uSunCol * (pow(sd, 10.0) * 0.11 + pow(sd, 80.0) * 0.32) * uGlow;
+          // 低太阳时太阳一侧的横向晚霞
+          col += uSunCol * uBand * pow(sd, 1.5) * smoothstep(-0.02, 0.10, h) * (1.0 - smoothstep(0.10, 0.42, h)) * 0.15;
+
+          /* —— 程序化云层：球面投影 + 朝太阳自遮挡，受光边暖亮、背光底沉 —— */
+          if (h > 0.012 && uCloudAlpha > 0.002) {
+            float y = max(h, 0.015);
+            vec2 p = d.xz / (y + 0.14) * 2.4;
+            vec2 wind = vec2(uTime * 0.006, uTime * 0.002);
+            float big = fbm3(p * 0.62 + wind * 0.55);
+            float det = fbm2(p * 2.1 - wind * 0.4 + 9.1);
+            float dens = big * 0.70 + det * 0.30;
+            float th = 0.52 - uCloudCover * 0.24;
+            float cov = smoothstep(th, th + 0.16, dens);
+            vec2 sunOff = uSunDir.xz / max(length(uSunDir.xz), 0.001) * (0.38 + 0.34 * pow(sd, 4.0));
+            float densSun = fbm3((p + sunOff) * 0.62 + wind * 0.55) * 0.70 + det * 0.30;
+            float lit = clamp(0.52 + (dens - densSun) * 3.2 + (1.0 - dens) * 0.28, 0.0, 1.0);
+            float rim = pow(sd, 5.0);
+            vec3 c = mix(uCloudDark, uCloudLit, smoothstep(0.08, 0.92, lit));
+            c += uSunCol * rim * (1.0 - cov * 0.35) * 0.46;
+            float fadeH = smoothstep(0.015, 0.13, h);
+            float a = cov * fadeH * uCloudAlpha;
+            // 薄纱卷云（横向拉伸的细丝）
+            float cir = smoothstep(0.54, 0.88, fbm2(vec2(p.x * 0.22 + wind.x * 0.6, p.y * 1.15 - wind.y * 0.4) + 17.0));
+            col = mix(col, mix(uCloudLit, uHor, 0.30), cir * 0.20 * fadeH * uCloudAlpha);
+            col = mix(col, c, a);
+          }
           // 地平线以下平滑过渡到雾色：地形走廊尽头与天空之间不会出现色差缝
           col = mix(col, uFog, smoothstep(0.05, -0.04, h));
+          // 轻微抖动抑制渐变色带
+          col += (hash21(gl_FragCoord.xy) - 0.5) * 0.012;
           gl_FragColor = vec4(col, 1.0);
         }`
     });
@@ -186,46 +233,15 @@ export class SkySystem {
     scene.add(this.moon);
 
     /* —— 远山两层 —— */
-    this.farRidgeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false, side: THREE.DoubleSide });
-    this.nearRidgeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false, side: THREE.DoubleSide });
+    this.farRidgeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true, fog: false, side: THREE.DoubleSide });
+    this.nearRidgeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true, fog: false, side: THREE.DoubleSide });
     this.farRidge = new THREE.Mesh(buildRidge(3200, 0.104, 0.036, 0.0055, 1.2, 220), this.farRidgeMat);
     this.nearRidge = new THREE.Mesh(buildRidge(2700, 0.06, 0.03, 0.0085, 4.4, 220), this.nearRidgeMat);
     this.farRidge.renderOrder = -50; this.nearRidge.renderOrder = -40;
     scene.add(this.farRidge, this.nearRidge);
 
-    /* —— 云 —— */
-    this.cloudGeo = new THREE.SphereGeometry(1, 9, 6);
+    /* —— 云：全部在穹顶片元着色器里程序化生成（不再用球团网格） —— */
     this.clouds = [];
-    {
-      const r = mulberry(77);
-      const layout = [
-        [-1.55, 0.20, 1.0], [-0.95, 0.31, 0.72], [-0.42, 0.235, 0.86], [0.08, 0.315, 0.5],
-        [0.48, 0.20, 0.94], [0.95, 0.33, 0.78], [1.42, 0.24, 0.88], [1.9, 0.3, 0.7], [2.55, 0.22, 0.9],
-        [3.3, 0.3, 0.8], [-2.6, 0.26, 0.82], [-3.4, 0.32, 0.75]
-      ];
-      for (const [az, el, sz] of layout) {
-        const R = 2900, w = 120 + r() * 70;
-        const grp = new THREE.Group();
-        const bodyMat = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false, fog: false, opacity: 0.3 });
-        const litMat = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false, fog: false, opacity: 0.24 });
-        const blobs = [
-          [0, 0, 0, 1.55, 0.44, 0.9, 0], [-0.9, 0.12, 0.05, 0.95, 0.32, 0.7, 0],
-          [0.85, 0.1, -0.05, 1.05, 0.34, 0.72, 0], [-0.25, 0.3, 0, 0.85, 0.36, 0.62, 1],
-          [0.5, 0.22, 0.02, 0.62, 0.28, 0.55, 1], [-0.6, -0.1, 0.1, 0.8, 0.26, 0.6, 0]
-        ];
-        for (const [bx, by, bz, sx, sy, sz2, lit] of blobs) {
-          const m = new THREE.Mesh(this.cloudGeo, lit ? litMat : bodyMat);
-          m.position.set(bx * w * sz, by * w * sz, bz * w); m.scale.set(sx * w * sz, sy * w * sz, sz2 * w);
-          grp.add(m);
-        }
-        grp.userData = { az, el, R, w, sp: 0.35 + r() * 0.4, bodyMat, litMat };
-        grp.renderOrder = -60;
-        grp.position.set(Math.sin(az) * R, Math.tan(el) * R, Math.cos(az) * R);
-        grp.rotation.y = az;
-        scene.add(grp);
-        this.clouds.push(grp);
-      }
-    }
 
     /* —— 飞鸟 —— */
     this.birdTex = birdsTex();
@@ -298,6 +314,16 @@ export class SkySystem {
     u.uGlow.value = vis * (0.28 + (1 - clamp(e, 0, 1)) * 0.95);
     u.uBand.value = clamp((0.55 - e) / 0.55, 0, 1) * vis;
     u.uFog.value.set(clamp(fogC[0], 0, 255) / 255, clamp(fogC[1], 0, 255) / 255, clamp(fogC[2], 0, 255) / 255);
+    // 程序化云：云量与云色跟随时段/太阳色/夜色
+    u.uTime.value = time;
+    u.uCloudCover.value = 0.42 + 0.075 * Math.sin(clock * TAU + 0.5);
+    const cloudLit = mix(mix(sky.mid, [255, 250, 242], 0.66), sunCol, 0.16 + 0.34 * warm);
+    const cloudDark = mix(mix(sky.top, sky.mid, 0.40), sunCol, 0.22 * warm);
+    const cl = mix(cloudLit, cloudDark, sky.night * 0.78);
+    const cd = mix(cloudDark, sky.top, sky.night * 0.45);
+    u.uCloudLit.value.copy(rawRGB(cl));
+    u.uCloudDark.value.copy(rawRGB(cd));
+    u.uCloudAlpha.value = (0.86 - sky.night * 0.45) * (0.88 + 0.12 * clamp(e * 1.3, 0, 1));
     this.dome.position.copy(camPos);
 
     /* 星星 / 月亮 */
@@ -328,20 +354,6 @@ export class SkySystem {
     this.nearRidge.position.set(camPos.x, camPos.y - 62, camPos.z);
     setCol(this.farRidgeMat.color, mix(sky.mid, sky.hor, 0.62), 0.96);
     setCol(this.nearRidgeMat.color, mix(shade([58, 74, 86], sky.amb), sky.hor, 0.42), 0.98);
-
-    /* 云 */
-    const cbase = mix([255, 246, 240], [255, 188, 155], clamp((clock - 0.45) / 0.25, 0, 1));
-    const ccol = mix(sky.mid, mix(cbase, [86, 96, 140], sky.night * 0.8), 0.46);
-    const calpha = (0.22 + sky.amb * 0.2) * (1 - sky.night * 0.5);
-    for (const c of this.clouds) {
-      const ud = c.userData;
-      const az = ud.az + time * 0.004 * ud.sp;
-      c.position.set(camPos.x + Math.sin(az) * ud.R, Math.tan(ud.el) * ud.R, camPos.z + Math.cos(az) * ud.R);
-      c.rotation.y = az;
-      // 多层球体彼此重叠，单层透明度压低一些，叠起来才接近原版单层云的浓度
-      setCol(ud.bodyMat.color, ccol); ud.bodyMat.opacity = calpha * 0.62;
-      setCol(ud.litMat.color, mix(ccol, [255, 244, 232], 0.24)); ud.litMat.opacity = calpha * 0.5;
-    }
 
     /* 飞鸟 */
     const birdOp = sky.night >= 0.72 ? 0 : 0.5 * (1 - sky.night * 0.5);
@@ -387,6 +399,6 @@ export class SkySystem {
       fog.near = 420;
       fog.far = 1900;
     }
-    return { e, vis, warm, level };
+    return { e, vis, warm, level, sunDir: sdir, sunCol };
   }
 }

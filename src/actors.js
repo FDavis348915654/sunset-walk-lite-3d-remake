@@ -497,6 +497,47 @@ export class AmbientLife {
       this.fireflies.frustumCulled = false;
       scene.add(this.fireflies);
     }
+
+    /* 阳光里的浮尘 / 花粉：白天与金色时刻的近景氛围（很淡的暖色光点，夜里收掉） */
+    {
+      const N = quality.touch ? 36 : 76, r = mulberry(909);
+      const pos = new Float32Array(N * 3), ph = new Float32Array(N), sz = new Float32Array(N);
+      for (let i = 0; i < N; i++) {
+        pos[i * 3] = (r() - 0.5) * 560; pos[i * 3 + 1] = 24 + r() * 150; pos[i * 3 + 2] = (r() - 0.5) * 600;
+        ph[i] = r() * 6; sz[i] = 0.55 + r() * 1.15;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      geo.setAttribute("aPhase", new THREE.BufferAttribute(ph, 1));
+      geo.setAttribute("aSize", new THREE.BufferAttribute(sz, 1));
+      this.moteMat = new THREE.ShaderMaterial({
+        transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+        uniforms: { uTime: { value: 0 }, uOpacity: { value: 0 }, uPixelRatio: { value: 1 }, uWarm: { value: new THREE.Color(1, 0.9, 0.68) } },
+        vertexShader: `
+          attribute float aPhase; attribute float aSize;
+          uniform float uTime, uPixelRatio; varying float vA;
+          void main(){
+            vec3 p = position;
+            p.x += sin(uTime * 0.33 + aPhase * 2.0) * 16.0 + sin(uTime * 0.12 + aPhase) * 14.0;
+            p.z += cos(uTime * 0.27 + aPhase) * 16.0;
+            p.y += sin(uTime * 0.46 + aPhase * 1.7) * 10.0;
+            vec4 mv = modelViewMatrix * vec4(p, 1.0);
+            gl_Position = projectionMatrix * mv;
+            vA = 0.55 + 0.45 * sin(uTime * 0.85 + aPhase * 3.0);
+            gl_PointSize = clamp(aSize * 300.0 / max(-mv.z, 1.0), 1.4, 7.0) * uPixelRatio;
+          }`,
+        fragmentShader: `
+          uniform vec3 uWarm; uniform float uOpacity; varying float vA;
+          void main(){
+            float d = length(gl_PointCoord - 0.5);
+            float a = smoothstep(0.5, 0.05, d) * vA * uOpacity;
+            gl_FragColor = vec4(uWarm, a);
+          }`
+      });
+      this.motes = new THREE.Points(geo, this.moteMat);
+      this.motes.frustumCulled = false; this.motes.renderOrder = 3;
+      scene.add(this.motes);
+    }
   }
 
   _spawnLeaf(l, camZ) {
@@ -564,6 +605,16 @@ export class AmbientLife {
         arr[i * 3] = x; arr[i * 3 + 1] = groundH(x, z) + 12 + Math.sin(time * 1.9 + i) * 10; arr[i * 3 + 2] = z;
       }
       d.geo.attributes.position.needsUpdate = true;
+    }
+
+    /* 浮尘 / 花粉：太阳出来时淡淡浮在镜头周围，入夜收掉 */
+    {
+      const mo = clamp((1 - n * 1.35) * 0.46, 0, 1) * (0.72 + 0.28 * clamp(sky.amb, 0, 1));
+      this.moteMat.uniforms.uOpacity.value = mo;
+      this.moteMat.uniforms.uTime.value = time;
+      this.moteMat.uniforms.uPixelRatio.value = quality.dpr;
+      this.motes.visible = mo > 0.02;
+      if (this.motes.visible) this.motes.position.set(cam.x, groundH(cam.x, cam.z), cam.z);
     }
   }
 }
