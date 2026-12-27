@@ -17,7 +17,7 @@ const BOOT = { t0: performance.now(), marks: [], firstFrame: 0, frames: 0 };
 const mark = (n) => { BOOT.marks.push([n, +(performance.now() - BOOT.t0).toFixed(1)]); };
 mark("module");
 const $ = (id) => document.getElementById(id);
-const VER = "v2.5.5";
+const VER = "v2.6.0";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -529,11 +529,21 @@ function update(dt) {
     const nx = cam.x + vx * sp * spd * dt, nz = cam.z + vz * sp * spd * dt;
     const pz = W.pathX(nz), off = nx - pz;
     let hx = nx, hitWall = false, hitFence = false;
-    // 临溪/陡坡一侧的木护栏：挡在路肩外 2.2（栏杆立在 4.2，不会穿进栏杆里）；留了缺口的长椅/小发现处不挡
-    const flim = W.HALF + 2.2;
-    if (Math.abs(off) > flim) {
-      const side = off > 0 ? 1 : -1;
-      if (W.fenceAt(nz, side)) { hx = pz + side * flim; hitFence = true; }
+    /* 临溪/陡坡一侧的木护栏：只当一堵「墙」——挡的是**这一次移动跨过了栏杆线**（路内侧 ↔ 栏杆外侧）。
+       ★ 以前只要落点在 flim 之外就硬把人拉回 flim：绕过护栏外侧散步、或沿缺口走到栏外后顺着走，
+         一进到有护栏的路段就会被瞬移拽回路边（「离护栏很远也被拽过去」）。v2.5.6 改为只在跨线时挡。 */
+    {
+      const flim = W.HALF + 2.2;
+      const oldOff = cam.x - W.pathX(cam.z);
+      for (const side of [-1, 1]) {
+        const wall = side * flim;
+        const prevRel = oldOff - wall, nextRel = off - wall;
+        const cross = prevRel * nextRel < 0 || (prevRel === 0 && nextRel !== 0);
+        if (cross && W.fenceAt(nz, side)) {              // 护栏在缺口处（长椅/小发现）不挡
+          hx = pz + wall + (prevRel > 0 ? 0.6 : -0.6);   // 退回穿越前那一侧，留 0.6 余量不贴死在线上
+          hitFence = true; break;
+        }
+      }
     }
     const off2 = hx - pz;
     if (Math.abs(off2) > W.BOUND) { hx = pz + Math.sign(off2) * W.BOUND; hitWall = true; }
@@ -753,7 +763,7 @@ cam.z = 40; cam.x = W.pathX(40); cam.yaw = Math.atan2(W.pathX(180) - W.pathX(40)
    ④ 编译完成 → ready → 如果有排队的开始就立刻开始，随后正常出帧 */
 let ready = false, pendingStart = false, pendingOpts = null;
 terrain.update(cam.z);
-veg.update(cam.x, cam.z, 0);
+veg.update(cam.x, cam.z, 0, true);   // flush：首帧把可见区块一次补齐
 mark("warmWorld");
 (function prepareShaders() {
   const r = renderer, canAsync = typeof r.compileAsync === "function";

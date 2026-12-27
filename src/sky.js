@@ -187,7 +187,7 @@ export class SkySystem {
         uTop: { value: rawRGB(now.top) }, uMid: { value: rawRGB(now.mid) }, uHor: { value: rawRGB(now.hor) },
         uSunDir: { value: new THREE.Vector3(0, 0.2, 1) }, uSunCol: { value: new THREE.Vector3(1, 0.7, 0.4) },
         uGlow: { value: 0.4 }, uBand: { value: 0.3 }, uFog: { value: new THREE.Vector3(0.8, 0.78, 0.7) },
-        uTime: { value: 0 }, uCloudCover: { value: 0.42 }, uCloudAlpha: { value: 0.82 },
+        uTime: { value: 0 }, uCloudCover: { value: 0.20 }, uCloudAlpha: { value: 0.82 },
         uCloudLit: { value: new THREE.Vector3(0.95, 0.93, 0.9) }, uCloudDark: { value: new THREE.Vector3(0.45, 0.5, 0.62) },
         tNoise: { value: cloudNoiseTex(256) }
       },
@@ -225,7 +225,11 @@ export class SkySystem {
           vec2 uv = d.xz * shellT(d.y, k, c) + vec2(uTime * 0.022, uTime * 0.008) * drift;
           float n = cloudDens(uv);
           float nS = cloudDens(uv + sunXZ * sl);
-          float th = 0.53 - cover * 0.22;
+          /* 覆盖率阈值（v2.5.6 重新标定）：原来 th = 0.53 - cover*0.22，而云噪声 n=0.7R+0.3G 的分布是
+             中位 0.50、q90 0.64、q98 0.74 —— 阈值几乎不随 cover 动，导致「晴朗」时也有 ~19% 的云量权重（满屏碎云）。
+             改为 th = 0.80 - 1.02*cover：cover=0.025 时几乎无云（<1%）；0.10 时几缕淡云；
+             0.20 时约两成天空有云；0.26 时约三成（成团散落的积云）。 */
+          float th = 0.80 - 1.02 * cover;
           float cov = smoothstep(th, th + 0.15, n);
           float lit = clamp(0.46 + (n - nS) * 3.8 + (1.0 - n) * 0.34, 0.0, 1.0);
           vec3 c3 = mix(uCloudDark, uCloudLit, smoothstep(0.05, 0.95, lit));
@@ -251,13 +255,14 @@ export class SkySystem {
           if (h > 0.004 && uCloudAlpha > 0.002) {
             vec2 sunXZ = uSunDir.xz / max(length(uSunDir.xz), 0.001);
             float fadeH = smoothstep(0.008, 0.12, h);
-            // 1) 卷云细丝（横向拉伸的丝缕）
+            // 1) 卷云细丝（横向拉伸的丝缕）：随云量缩放——晴朗时只剩一丝极淡的丝缕，多云时才成片
             {
+              float cw = clamp(uCloudCover / 0.20, 0.0, 1.0);
               vec2 uv = d.xz * shellT(h, 1.957, 0.40);
               vec2 uvc = vec2(uv.x * 0.32 + uTime * 0.032, uv.y * 0.90 + uTime * 0.010);
               float cz = texture2D(tNoise, uvc).b * 0.62 + texture2D(tNoise, uvc * 2.4 + vec2(0.23, 0.71)).g * 0.38;
               float cir = smoothstep(0.54, 0.90, cz);
-              col = mix(col, mix(uCloudLit, uHor, 0.32), cir * 0.26 * fadeH * uCloudAlpha);
+              col = mix(col, mix(uCloudLit, uHor, 0.32), cir * 0.26 * (0.18 + 0.82 * cw) * fadeH * uCloudAlpha);
             }
             // 2) 高层薄云：R=9000 / h=2900 / cell=3000 → k=3.00, c=0.322
             vec4 hi = cloudShell(d, 3.00, 0.322, 0.55, uCloudCover * 0.84, 0.52, 0.20, sunXZ);
@@ -429,18 +434,25 @@ export class SkySystem {
     u.uFog.value.set(clamp(fogC[0], 0, 255) / 255, clamp(fogC[1], 0, 255) / 255, clamp(fogC[2], 0, 255) / 255);
     // 程序化云：云量与云色跟随时段/太阳色/夜色
     u.uTime.value = time;
-    // 云量（用户：云层不用很密集）—— 0.27 左右：蓝天占大部、云成团散落
-    u.uCloudCover.value = 0.27 + 0.06 * Math.sin(clock * TAU + 0.5);
+    /* 云量（v2.5.6）：不再固定在 0.27 左右，而是像一个「天气」慢周期在摆动——
+       晴朗（几乎无云，约 0.03，蓝天为主、只剩几缕极淡的丝）↔ 多云（成团散落的积云，最高约 0.26）。
+       用不随昼夜回绕的 time（页面运行秒数）驱动：两个不同周期的正弦叠加（210s 主周期 + 88s 次周期），
+       约 1 分钟从晴朗过渡到多云，再约 1 分多钟回落；开场时接近晴朗、随后逐渐起云。 */
+    const wRaw = 0.5 + 0.5 * (0.68 * Math.sin(time * TAU / 210 - 0.95) + 0.32 * Math.sin(time * TAU / 88 - 0.5));
+    const cover = 0.025 + 0.235 * Math.pow(wRaw, 1.5);
+    this.cloudCover = cover;
+    u.uCloudCover.value = cover;
     const cloudLit = mix(mix(sky.mid, [255, 250, 242], 0.66), sunCol, 0.16 + 0.34 * warm);
     const cloudDark = mix(mix(sky.top, sky.mid, 0.40), sunCol, 0.22 * warm);
     const cl = mix(cloudLit, cloudDark, sky.night * 0.78);
     const cd = mix(cloudDark, sky.top, sky.night * 0.45);
     u.uCloudLit.value.copy(rawRGB(cl));
     u.uCloudDark.value.copy(rawRGB(cd));
-    u.uCloudAlpha.value = (0.86 - sky.night * 0.45) * (0.88 + 0.12 * clamp(e * 1.3, 0, 1));
+    // 云的通透度也随云量：晴朗时剩下的薄云更淡（免得太空也有存在感），多云时接近满不透明
+    u.uCloudAlpha.value = (0.86 - sky.night * 0.45) * (0.88 + 0.12 * clamp(e * 1.3, 0, 1)) * (0.55 + 0.45 * clamp(cover / 0.16, 0, 1));
     // 云影：白天有云时地面/树冠上有缓慢漂移的柔和暗斑，入夜归零
     ATM.uCloudT.value = time;
-    ATM.uCloudSh.value = clamp((e - 0.02) * 3.0, 0, 1) * 0.34 * (0.62 + 0.5 * u.uCloudCover.value);
+    ATM.uCloudSh.value = clamp((e - 0.02) * 3.0, 0, 1) * 0.34 * (0.12 + 1.9 * cover);   // 云影随云量：晴天几乎没有云影
     this.dome.position.copy(camPos);
 
     /* 星星 / 月亮 */

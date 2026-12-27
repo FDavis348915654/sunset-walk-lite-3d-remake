@@ -19,10 +19,10 @@ export class EnvReflect {
     this.renderer = renderer; this.scene = scene;
     this.enabled = !!hdr;                       // 没有半浮点渲染目标（老设备）时退回解析近似
     this.size = touch ? 96 : 256;
-    this.moveDist2 = (touch ? 100 : 48) ** 2;   // 相机水平移动超过它才重拍
+    this.moveDist2 = (touch ? 96 : 42) ** 2;    // 相机水平移动超过它才重拍
     this.clockDelta = touch ? 0.03 : 0.012;     // 天色变化超过它才重拍（云漂 / 早晚变色）
-    this.interval = touch ? 4.5 : 1.5;          // 秒；最迟多久重拍一次（云在动、树在摇，短一点让新旧差异小）
-    this.blendDur = touch ? 0.7 : 0.5;          // 新倒影淡入时长（秒）：旧立方体 → 新立方体 交叉淡入，消除“每过几秒水面跳一下”
+    this.interval = touch ? 6.0 : 3.0;          // 秒；最迟多久重拍一轮（v2.5.6：1.5→3.0，减少重拍次数）
+    this.blendDur = touch ? 1.8 : 1.2;          // 新倒影淡入时长（秒）：旧 → 新交叉淡入，占每轮的 40%，慢到看不出切换
     const mkRT = () => new THREE.WebGLCubeRenderTarget(this.size, {
       type: hdr ? THREE.HalfFloatType : THREE.UnsignedByteType,
       minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,

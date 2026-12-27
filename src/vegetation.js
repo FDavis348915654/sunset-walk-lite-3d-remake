@@ -6,7 +6,7 @@
 import * as THREE from "three";
 import {
   VEG, CG, CH, HALF, TAU, clamp, lerp, mix, groundH, pathX, getGenChunk, mulberry, PICKS, CREEK_HALF,
-  ATM, GLSL_CLOUD, GLSL_SHADE_VERT, fenceModules
+  ATM, GLSL_CLOUD, GLSL_SHADE_VERT, fenceModules, creekX, inWater, zoneAt2
 } from "./world.js";
 import { terrainSurfH } from "./terrain.js";
 
@@ -70,23 +70,52 @@ class GeoBuilder {
 /* ------------------------------ 风吹摆动注入 + 云影 ------------------------------ */
 const WIND = { value: 0 };
 function cloudUniforms(sh) { sh.uniforms.uCloudT = ATM.uCloudT; sh.uniforms.uCloudSh = ATM.uCloudSh; }
-function windify(mat, amp) {
+function windify(mat, amp, dist) {
   // ★ 摆幅 uWindAmp 走 uniform（不再拼进 shader 源码）：草/芦苇/蕨参数完全相同 → 共用 1 个着色器程序，
   //   少编译几个程序 = 启动首帧明显更快（v2.4.2 加载提速）
+  // ★ v2.5.6 距离细化（参考草的 GPU 渲染方案：Jahrmann & Wimmer 2017 按距离剔除；Papavasiliou JCGT 2015
+  //   超出可分辨距离就不逐株画；GPU 草管线的「distance thinning + width compensation」）：
+  //   · 远距离按概率抽稀（每株一个稳定伪随机数 gH，山脊/近景不闪烁），留下的大草丛放大 1/√keep 补足覆盖度；
+  //   · 超过 uGrassB 直接剔除（把顶点丢到裁剪空间外）——远处草在屏幕上只有 1~2 像素，画了只是 Quad Overdraw；
+  //   · 近处不动（uGrassA 以内保持 100% 原样）。
+  //   dist = { a: 开始抽稀距离, b: 完全剔除距离, k: 最远处保留比例 }；不给就不做（静态小物等）。
+  const gd = dist || null;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uWindT = WIND; shader.uniforms.uWindAmp = { value: amp }; cloudUniforms(shader);
-    shader.vertexShader = "uniform float uWindT, uWindAmp;\nvarying vec3 vShW;\n" + shader.vertexShader.replace(
+    if (gd) { shader.uniforms.uGrassA = { value: gd.a }; shader.uniforms.uGrassB = { value: gd.b }; shader.uniforms.uGrassK = { value: gd.k }; }
+    shader.vertexShader = "uniform float uWindT, uWindAmp;" +
+      (gd ? "\nuniform float uGrassA, uGrassB, uGrassK;" : "") + "\nvarying vec3 vShW;\n" + shader.vertexShader.replace(
       "#include <begin_vertex>",
       `#include <begin_vertex>
       #ifdef USE_INSTANCING
         float wph = instanceMatrix[3].x * 0.071 + instanceMatrix[3].z * 0.093;
         float wk = max(0.0, position.y);
         float wv = sin(uWindT * 1.35 + wph) + 0.45 * sin(uWindT * 2.2 + wph * 1.7);
+        ${gd ? `
+        vec3 gW = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        float gD = distance(gW, cameraPosition);
+        float gKeep = mix(1.0, uGrassK, smoothstep(uGrassA, uGrassB, gD));
+        vec2 gq = mod(gW.xz, 41.0);
+        float gH = fract(sin(dot(gq, vec2(0.733, 0.419))) * 137.0);
+        float gSc = gH < gKeep ? inversesqrt(max(gKeep, 0.05)) : 0.0;
+        ` : `
+        float gSc = 1.0;
+        `}
         transformed.x += wv * wk * wk * uWindAmp;
         transformed.z += wv * wk * 0.55 * uWindAmp;
+        transformed *= gSc;
       #endif
       ${GLSL_SHADE_VERT}`
     );
+    if (gd) {
+      shader.vertexShader = shader.vertexShader.replace(
+        "#include <project_vertex>",
+        `#include <project_vertex>
+        #ifdef USE_INSTANCING
+          if (gSc < 0.001) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);   // 抽稀掉/超距的草：直接丢出裁剪空间
+        #endif`
+      );
+    }
     shader.fragmentShader = "uniform float uCloudT, uCloudSh;\nvarying vec3 vShW;\n" + shader.fragmentShader.replace(
       "#include <color_fragment>",
       "#include <color_fragment>\n" + GLSL_CLOUD
@@ -394,6 +423,32 @@ function buildTuftGeo() {
   return g;
 }
 
+/** 茂密小草层用的极小草丛几何（v2.6.0）：4 片叶 × 3 三角 = 12 三角，高/宽归一化（0.6~1.0），
+ *  顶点色 根深→中绿→尖亮；与草簇共用 matGrass（同一风摆程序 / 云影 / 距离抽稀），只多 1 个 InstancedMesh。 */
+function buildDenseGrassGeo() {
+  const p = [], c = [], idx = [];
+  const cb = colLin(40, 78, 40), cm = colLin(84, 140, 72), ct = colLin(150, 196, 104);
+  for (let i = 0; i < 5; i++) {
+    const a = i * 1.2566 + 0.5, ca = Math.cos(a), sa = Math.sin(a);
+    const px = -sa, pz = ca;
+    const h = 0.58 + 0.42 * (((i * 5) % 5) / 4);
+    const lean = 0.16 + 0.28 * (((i * 3) % 4) / 3);
+    const w0 = 0.135, w1 = 0.095;
+    const o = p.length / 3;
+    const b1 = lean * 0.26, b2 = lean * 0.90, y1 = h * 0.56;
+    p.push(ca * 0.02 - px * w0, 0, sa * 0.02 - pz * w0, ca * 0.02 + px * w0, 0, sa * 0.02 + pz * w0);
+    p.push(ca * b1 - px * w1, y1, sa * b1 - pz * w1, ca * b1 + px * w1, y1, sa * b1 + pz * w1);
+    p.push(ca * b2, h, sa * b2);
+    c.push(...cb, ...cb, ...cm, ...cm, ...ct);
+    idx.push(o, o + 1, o + 2, o + 1, o + 3, o + 2, o + 2, o + 3, o + 4);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(p, 3));
+  g.setAttribute("color", new THREE.Float32BufferAttribute(c, 3));
+  g.setIndex(idx); g.computeVertexNormals(); g.computeBoundingSphere();
+  return g;
+}
+
 function buildReedGeo() {
   const p = [], c = [], idx = [];
   const cb = colLin(90, 124, 72), ct = colLin(128, 160, 92);
@@ -573,9 +628,9 @@ function createKit() {
   kit.matBark = new THREE.MeshLambertMaterial({ map: barkTexture(false) }); shadeFx(kit.matBark, "bark");
   kit.matBirch = new THREE.MeshLambertMaterial({ map: barkTexture(true) }); shadeFx(kit.matBirch, "birch");
   kit.matStem = new THREE.MeshLambertMaterial({ color: 0xffffff }); shadeFx(kit.matStem, "stem");
-  kit.matGrass = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); windify(kit.matGrass, 0.14);
-  kit.matReed = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); windify(kit.matReed, 0.11);
-  kit.matFern = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); windify(kit.matFern, 0.07);
+  kit.matGrass = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); windify(kit.matGrass, 0.14, { a: 260, b: 900, k: 0.28 });
+  kit.matReed = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); windify(kit.matReed, 0.11, { a: 420, b: 1350, k: 0.40 });
+  kit.matFern = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); windify(kit.matFern, 0.07, { a: 280, b: 950, k: 0.34 });
   kit.matBloom = new THREE.MeshLambertMaterial({ flatShading: true }); windify(kit.matBloom, 0.085);
   kit.matPetal = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); shadeFx(kit.matPetal, "petal");
   kit.matCenter = new THREE.MeshLambertMaterial({ color: 0xffffff }); shadeFx(kit.matCenter, "center");
@@ -603,6 +658,7 @@ function createKit() {
   kit.geoTrunk = trunkGeo();
   kit.geoStem = (() => { const g = new THREE.CylinderGeometry(0.5, 0.85, 1, 5, 1); g.translate(0, 0.5, 0); return g; })();
   kit.geoTuft = buildTuftGeo();
+  kit.geoDenseGrass = buildDenseGrassGeo();
   kit.geoReed = buildReedGeo();
   kit.geoFern = buildFernGeo();
   kit.geoRock = rockGeo();
@@ -700,13 +756,24 @@ function createKit() {
 /* ------------------------------ 实例桶辅助 ------------------------------ */
 const _dummy = new THREE.Object3D();
 const _col = new THREE.Color();
+const _upV = new THREE.Vector3(0, 1, 0), _tmpN = new THREE.Vector3();
+/* 贴地暗斑 / 光晕的实例：按地形坡度倾斜（四元数把 +Y 转到地面法线），坡面上不再被地形切成一半。
+   返回 {x,y,z 局部坐标, sx/sy/sz, qn 法线}；size 为圆盘直径。 */
+function groundDecal(wx, wz, lx, lz, size, baseY, lift) {
+  const e = 6;
+  const nx = (groundH(wx - e, wz) - groundH(wx + e, wz)) / (2 * e);
+  const nz = (groundH(wx, wz - e) - groundH(wx, wz + e)) / (2 * e);
+  const il = 1 / Math.hypot(nx, 1, nz);
+  return { x: lx, y: baseY + lift, z: lz, sx: size, sy: 1, sz: size, qn: [nx * il, il, nz * il], c: [255, 255, 255] };
+}
 function makeInstanced(geo, mat, list, cast, receive) {
   if (!list.length) return null;
   const im = new THREE.InstancedMesh(geo, mat, list.length);
   for (let i = 0; i < list.length; i++) {
     const it = list[i];
     _dummy.position.set(it.x, it.y, it.z);
-    _dummy.rotation.set(it.rx || 0, it.ry || 0, it.rz || 0);
+    if (it.qn) _dummy.quaternion.setFromUnitVectors(_upV, _tmpN.set(it.qn[0], it.qn[1], it.qn[2]));
+    else _dummy.rotation.set(it.rx || 0, it.ry || 0, it.rz || 0);
     _dummy.scale.set(it.sx, it.sy, it.sz);
     _dummy.updateMatrix();
     im.setMatrixAt(i, _dummy.matrix);
@@ -886,7 +953,15 @@ export class Vegetation {
     scene.add(this.group);
     this.chunks = new Map();
     this._lodQ = new Set();
+    /* 待建区块队列（v2.5.6）：跨区块边界时远端一次会缺 7 块高模，一帧同步建完实测 27ms 卡顿；
+       改为排队每帧最多建 2 块（补的最远端在雾里，晚几帧出现看不出来）。传送/首帧（缺很多）仍当帧补齐。 */
+    this._bldQ = new Map();
+    this.buildPerFrame = 2;
     this.radius = opts.radius || 2;
+    /* LOD 分界（v2.5.6）：桌面（radius 3）范围内**全部用高模**——实测 37 块高模 = 248k 三角 / 270 draw call，
+       单帧同步耗时 2.5ms（与混用 LOD 时相当），换来「散步时树不再从低模跳成高模」；触屏（radius 2）仍保留
+       内圈 3×3 高模 + 外圈低模（手机性能余量小）。 */
+    this.hiR = this.radius >= 3 ? this.radius : 1;
     this.stats = { chunks: 0, instances: 0, lod: { hi: 0, lo: 0 } };
   }
 
@@ -902,7 +977,7 @@ export class Vegetation {
     };
     const ox = cx * VEG, oz = cz * VEG;
     const grp = new THREE.Group(); grp.position.set(ox, 0, oz);
-    const trunks = [], birches = [], canopies = [], conifers = [], bushes = [], tufts = [], blooms = [], stems = [], petals = [], centers = [], reeds = [], ferns = [], rocks = [], aos = [];
+    const trunks = [], birches = [], canopies = [], conifers = [], bushes = [], tufts = [], dense = [], blooms = [], stems = [], petals = [], centers = [], reeds = [], ferns = [], rocks = [], aos = [];
     const picks = [];
 
     // 树冠投影（给草/蕨/花做“向阳 / 树荫”分布与色调）：收本区块及外圈一格的树
@@ -933,7 +1008,7 @@ export class Vegetation {
         switch (o.t) {
           case "tree": {
             const h = o.h, r = o.r;
-            if (hi) aos.push({ x: lx, y: gy + 0.7, z: lz, sx: r * 1.7, sy: 1, sz: r * 1.7, c: [255, 255, 255] });
+            if (hi) aos.push(groundDecal(o.x, o.z, lx, lz, r * 1.7, gy, 1.25));
             // 三种树形（分布/尺寸仍由 seed 决定，不改）：白桦（细高、浅干）/ 针叶冷杉 / 阔叶。
             // 颜色改由「树龄 + 树况」各自决定（见 broadleafColors / birchColors / coniferColors）
             const species = seed < 0.15 ? 0 : seed > 0.72 ? 1 : 2;
@@ -983,7 +1058,7 @@ export class Vegetation {
             const bc = bushColors(seed, standAt(o.x, o.z));
             const c1 = bc.c1, c2 = bc.c2, c3 = bc.c3;
             if (hi) {
-              aos.push({ x: lx, y: gy + 0.6, z: lz, sx: r * 2.0, sy: 1, sz: r * 2.0, c: [255, 255, 255] });
+              aos.push(groundDecal(o.x, o.z, lx, lz, r * 2.0, gy, 1.25));
               bushes.push(
                 { x: lx - r * 0.42, y: gy + r * 0.40, z: lz, sx: r * 0.58, sy: r * 0.50, sz: r * 0.58, ry: seed * 6, c: c1 },
                 { x: lx + r * 0.36, y: gy + r * 0.34, z: lz + r * 0.12, sx: r * 0.53, sy: r * 0.45, sz: r * 0.53, ry: seed * 6, c: c2 },
@@ -1006,7 +1081,7 @@ export class Vegetation {
           }
           case "sapling": {
             const h = 54 * o.s;
-            aos.push({ x: lx, y: gy + 0.55, z: lz, sx: 40 * o.s, sy: 1, sz: 40 * o.s, c: [255, 255, 255] });
+            aos.push(groundDecal(o.x, o.z, lx, lz, 40 * o.s, gy, 1.15));
             trunks.push({ x: lx, y: gy, z: lz, sx: 1.35, sy: h * 0.7, sz: 1.35, ry: seed * 3, c: jit([122, 102, 74], seed, 0.15) });
             const sc = saplingColors(seed);   // 树苗：嫩绿
             canopies.push(
@@ -1049,7 +1124,7 @@ export class Vegetation {
           }
           case "rock": {
             const r = 17 * o.s;
-            if (hi) aos.push({ x: lx, y: gy + 0.45, z: lz, sx: r * 1.9, sy: 1, sz: r * 1.9, c: [255, 255, 255] });
+            if (hi) aos.push(groundDecal(o.x, o.z, lx, lz, r * 1.9, gy, 1.05));
             let rc = jit(C_ROCK, seed, 0.16);
             if (seed > 0.42) rc = mix(rc, [104, 132, 100], 0.42 * (seed - 0.42) / 0.58);   // 部分石头带苔绿
             rocks.push({ x: lx, y: gy + r * 0.26, z: lz, sx: r, sy: r * 0.72, sz: r * 0.86, ry: seed * TAU, rx: (seed - 0.5) * 0.3, c: rc });
@@ -1063,9 +1138,41 @@ export class Vegetation {
             const pole = new THREE.Mesh(K.geoLamp, K.matProp); pole.castShadow = true;
             const head = new THREE.Mesh(K.geoLampHead, K.matLampHead);
             const glow = new THREE.Sprite(K.matLampGlow); glow.position.set(26, 176.6, 0); glow.scale.setScalar(150);
-            const pool = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), K.matLampPool);
-            pool.rotation.x = -Math.PI / 2; pool.position.set(26, 1.4, 0); pool.scale.setScalar(265);
-            g.add(pole, head, glow, pool);
+            /* 地面光斑（v2.5.6 重做）：原来是一块平面正方形挂在 y=1.4，坡地上半边会被地形 depth 挡掉（硬直线切掉半边光）。
+               现在改成贴地圆盘网格：逐顶点按地形高度抬高 1.5，坡上也是一整片完整柔光；UV 用环形映射（圆边 = 径向渐变外缘 0）。 */
+            {
+              const R0 = 132, rings = 5, seg = 16, k = g.rotation.y === 0 ? 1 : -1;
+              const pos = [], uvs = [], idx = [];
+              const pushV = (vx, dz) => {
+                const wy = terrainSurfH(ox + lx + k * vx, oz + lz + k * dz) - gy + 1.5;
+                pos.push(vx, wy, dz); uvs.push(0.5 + (vx - 26) / (2 * R0), 0.5 + dz / (2 * R0));
+                return pos.length / 3 - 1;
+              };
+              const c0 = pushV(26, 0);
+              const ringStart = [];
+              for (let r = 1; r <= rings; r++) {
+                const rr = (R0 * r) / rings;
+                ringStart.push(pos.length / 3);
+                for (let s = 0; s < seg; s++) {
+                  const a = (s / seg) * TAU;
+                  pushV(26 + Math.cos(a) * rr, Math.sin(a) * rr);
+                }
+              }
+              for (let s = 0; s < seg; s++) idx.push(c0, ringStart[0] + s, ringStart[0] + ((s + 1) % seg));
+              for (let r = 1; r < rings; r++) {
+                const a0 = ringStart[r - 1], b0 = ringStart[r];
+                for (let s = 0; s < seg; s++) {
+                  const s1 = (s + 1) % seg;
+                  idx.push(a0 + s, b0 + s, b0 + s1, a0 + s, b0 + s1, a0 + s1);
+                }
+              }
+              const pg = new THREE.BufferGeometry();
+              pg.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+              pg.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+              pg.setIndex(idx);
+              g.add(new THREE.Mesh(pg, K.matLampPool));
+            }
+            g.add(pole, head, glow);
             grp.add(g);
             break;
           }
@@ -1086,17 +1193,74 @@ export class Vegetation {
             const g = new THREE.Group();
             const model = new THREE.Mesh(K.geoPick[o.k], K.matProp);
             model.castShadow = true;
-            const halo = new THREE.Mesh(K.geoPickHalo, K.matPickHalo);
-            halo.rotation.x = -Math.PI / 2; halo.position.y = 0.6; halo.scale.setScalar(30); halo.renderOrder = 1;
-            g.add(model, halo);
+            g.add(model);
             g.position.set(lx, gy + 0.5, lz);
             g.rotation.y = seed * TAU;
             g.visible = !this.isPicked(o.id);
             grp.add(g);
+            // 地面光晕（v2.5.6）：贴地圆盘（逐顶点按地形高度抬 0.9），不再是一块被坡地切掉一半的平板；
+            // 挂在 grp 上而不是拾取物组里，不跟着模型的偏航旋转/上下呼吸
+            const HR = 15, hp = [0, terrainSurfH(o.x, o.z) + 0.9, 0], hu = [0.5, 0.5], hi2 = [];
+            for (let q = 0; q < 10; q++) {
+              const a = (q / 10) * TAU, dx = Math.cos(a) * HR, dz = Math.sin(a) * HR;
+              hp.push(dx, terrainSurfH(o.x + dx, o.z + dz) + 0.9, dz);
+              hu.push(0.5 + dx / (2 * HR), 0.5 + dz / (2 * HR));
+            }
+            for (let q = 0; q < 10; q++) hi2.push(0, 1 + q, 1 + ((q + 1) % 10));
+            const hgeo = new THREE.BufferGeometry();
+            hgeo.setAttribute("position", new THREE.Float32BufferAttribute(hp, 3));
+            hgeo.setAttribute("uv", new THREE.Float32BufferAttribute(hu, 2));
+            hgeo.setIndex(hi2);
+            const halo = new THREE.Mesh(hgeo, K.matPickHalo);
+            halo.position.set(lx, 0, lz); halo.renderOrder = 1; halo.visible = g.visible;
+            grp.add(halo);
             picks.push({ id: o.id, g, baseY: gy + 0.5, ph: 1.3 + seed * 6, halo });
             break;
           }
         }
+      }
+    }
+
+    /* 茂密小草层（v2.6.0）：近处高细节区块里铺一层「小叶草丛」——
+       分层抖动网格（桌面 56×56 格 ≈ 0.24m 一格）每格按密度场保留一丛 5 叶小草 → 约 45~70 片叶/m² 的草毯
+       （对照参考：路旁成片高草、成团起伏、不露大片裸地）。密度/高矮随「光照与水分 + 路肩/溪岸」变化：
+       · 开阔草地最密最高；密林树冠下稀且矮（仍留少量耐阴草）；溪岸湿生带最密最高最嫩（离水线指数衰减）；
+       · 路肩草带（路沿外 0.15~2.5m）额外加密加高（道旁草最喜欢路边光照、也是参考图里的高草丛位置）；
+       · 两段低频噪声做「时密时疏」的斑块起伏（不是整齐草坪）；路面/水里不长。
+       沿用 matGrass（风摆 + 距离抽稀 + 云影）→ 不新增着色器程序；只在近处 ring≤1 显示（micro 层）。 */
+    if (hi) {
+      const dg = mulberry(((cx * 48271 + cz * 16807) >>> 0) + 917);
+      const GN = this.radius >= 3 ? 56 : 36, cell = VEG / GN;
+      const kx = cx * 2.3 + cz * 1.7;
+      for (let gz = 0; gz < GN; gz++) for (let gx = 0; gx < GN; gx++) {
+        const x = ox + (gx + 0.06 + dg() * 0.88) * cell;
+        const z = oz + (gz + 0.06 + dg() * 0.88) * cell;
+        const h1 = dg(), h2 = dg(), h3 = dg(), h4 = dg(), h5 = dg(), h6 = dg();
+        const off = Math.abs(x - pathX(z));
+        if (off < HALF + 4.2) continue;                          // 路面/路肩硬边不长
+        const cd = Math.abs(x - creekX(z)) - CREEK_HALF;          // 离小溪水线距离（<0 在水里）
+        if (cd < 3.5 || inWater(x, z, 4.5)) continue;
+        const zd0 = zoneAt2(x, z);
+        const rip = Math.exp(-Math.max(0, cd) / 85);              // 溪岸湿润增益
+        const verge = Math.exp(-(off - HALF - 4.2) / 48);         // 路肩草带增益（路沿外 ~1.3m 内最强）
+        const patch = 0.5 + 0.5 * (0.62 * Math.sin(x * 0.019 + z * 0.015 + kx) + 0.38 * Math.sin(x * 0.047 - z * 0.039 + 1.7));
+        let dens = clamp(1.04 - zd0 * 0.52, 0.28, 1.0);
+        dens *= 0.55 + 0.75 * patch * patch;                      // 两档起伏：厚处连着厚、薄处透地面
+        dens *= 1 + 0.65 * rip + 0.35 * verge;
+        const sh = inShade(x, z);
+        if (sh) dens *= 0.42;                                     // 树冠下稀（草要阳光）
+        if (h1 > Math.min(1, dens)) continue;
+        const gy = terrainSurfH(x, z);
+        const tall = (1 + 0.42 * rip + 0.30 * verge) * (sh ? 0.84 : 1) * (0.86 + 0.30 * Math.sin(x * 0.013 + z * 0.015 + 1.1));
+        const sxz = 12 + h3 * 5.5;
+        const sy = (11 + h2 * 13) * tall;
+        // 色调：常规青/嫩/枯由 grassTint 决定；再按低频「向阳暖带」把整片草毯染出金黄/暖黄绿的渐变
+        const warm = clamp(0.6 * Math.sin(x * 0.009 + z * 0.011 + 2.1) + 0.4 * Math.sin(x * 0.023 - z * 0.017 + 0.4), 0, 1);
+        const tint = mix(grassTint(h4, 0.06, 0.08), [252, 224, 146], warm * 0.40);
+        dense.push({
+          x: x - ox, y: gy, z: z - oz, sx: sxz, sy, sz: sxz,
+          ry: h5 * TAU, c: jit(shadeMix(tint, sh), h6, 0.15)
+        });
       }
     }
 
@@ -1137,9 +1301,10 @@ export class Vegetation {
     //   onlyMain=true → 放到 layer 3（只给主相机看）：草/花/蕨/根部 AO 这些小东西不进水面倒影的
     //   立方体拍摄，省下每帧拍倒影时的 draw call 与实例顶点（它们也都不投射/接收阴影，移层无副作用）
     let inst = 0;
+    const micro = [];   // 近景才画的微型植被（草簇/花/蕨/根部 AO）：远区块隐藏，省 draw call 与实例顶点
     const add = (geo, mat, list, cast, onlyMain) => {
       const m = makeInstanced(geo, mat, list, cast, false);
-      if (m) { if (onlyMain) m.layers.set(3); grp.add(m); inst += list.length; }
+      if (m) { if (onlyMain) { m.layers.set(3); micro.push(m); } grp.add(m); inst += list.length; }
     };
     if (hi) add(K.geoAO, K.matAO, aos, false, true);
     add(G.geoTrunk, K.matBark, trunks, true);
@@ -1156,10 +1321,11 @@ export class Vegetation {
     }
     add(K.geoReed, K.matReed, reeds, true);
     if (hi) add(K.geoFern, K.matFern, ferns, false, true);
+    if (hi) add(K.geoDenseGrass, K.matGrass, dense, false, true);   // 茂密小草层（micro 层：只在近处显示、不进倒影）
     add(G.geoRock, K.matRock, rocks, hi);
 
     this.group.add(grp);
-    const obj = { cx, cz, group: grp, picks, inst, hi };
+    const obj = { cx, cz, group: grp, picks, inst, hi, micro, microOn: undefined };
     this.chunks.set(this._chunkKey(cx, cz), obj);
     return obj;
   }
@@ -1172,16 +1338,38 @@ export class Vegetation {
   }
 
   /** 每帧：维护相机周围区块 & 小发现漂浮动画 */
-  update(camX, camZ, time) {
+  update(camX, camZ, time, flush) {
     const cx = Math.floor(camX / VEG), cz = Math.floor(camZ / VEG);
     const R = this.radius;
+    let missing = 0;
+    const want = [];
     for (let dz = -R; dz <= R; dz++) for (let dx = -R; dx <= R; dx++) {
       if (dx * dx + dz * dz > R * R + 1) continue;
-      const hi = Math.max(Math.abs(dx), Math.abs(dz)) <= 1;   // 近处 3×3 区块高细节，外圈低模
+      const hi = Math.max(Math.abs(dx), Math.abs(dz)) <= this.hiR;   // 桌面全高模；触屏内圈高模、外圈低模
       const k = this._chunkKey(cx + dx, cz + dz);
       const c = this.chunks.get(k);
-      if (!c) this._buildChunk(cx + dx, cz + dz, hi);
+      if (!c) { want.push([cx + dx, cz + dz, k, hi]); missing++; }
       else if (c.hi !== hi) this._lodQ.add(k);
+    }
+    if (missing) {
+      if (flush || missing > 12) {
+        // 首帧 / 传送：一次缺很多 → 当帧补齐
+        for (const [bx, bz, k, hi] of want) { this._bldQ.delete(k); if (!this.chunks.get(k)) this._buildChunk(bx, bz, hi); }
+      } else {
+        // 正常步行跨区块：只用排队（每帧 buildPerFrame 块），避免单帧同步建 7 块
+        for (const [bx, bz, k, hi] of want) if (!this._bldQ.has(k)) this._bldQ.set(k, [bx, bz, hi]);
+      }
+    }
+    if (this._bldQ.size) {
+      let budget = this.buildPerFrame;
+      for (const [k, v] of this._bldQ) {
+        const [bx, bz] = v;
+        const ddx = bx - cx, ddz = bz - cz;
+        if (ddx * ddx + ddz * ddz > R * R + 1 || this.chunks.has(k)) { this._bldQ.delete(k); continue; }
+        this._buildChunk(bx, bz, Math.max(Math.abs(ddx), Math.abs(ddz)) <= this.hiR);
+        this._bldQ.delete(k);
+        if (--budget <= 0) break;
+      }
     }
     for (const [k, c] of this.chunks) {
       // 严格按可见晶格（与上方生成条件一致）回收，避免外圈残留区块白白占 draw call
@@ -1194,7 +1382,7 @@ export class Vegetation {
       for (const k of Array.from(this._lodQ)) {
         const c = this.chunks.get(k);
         if (!c) { this._lodQ.delete(k); continue; }
-        const wantHi = Math.max(Math.abs(c.cx - cx), Math.abs(c.cz - cz)) <= 1;
+        const wantHi = Math.max(Math.abs(c.cx - cx), Math.abs(c.cz - cz)) <= this.hiR;
         if (c.hi === wantHi) { this._lodQ.delete(k); continue; }
         this._dropChunk(k);
         this._buildChunk(c.cx, c.cz, wantHi);
@@ -1202,16 +1390,24 @@ export class Vegetation {
         if (--n <= 0) break;
       }
     }
+    // 微型植被（草簇/花/蕨/根部 AO）只在相机所在区块及其一圈（ring ≤ 1，≈480~960 单位内）显示：
+    //   远区块只留树/灌/苇/石——树始终高模（无 LOD 跳变），草在 13m 外本就看不清，省下 ~28 个区块的微层 draw call；
+    //   草/蕨/苇自身再按距离在顶点着色器里抽稀（见 windify）。★ 只切 visible，不重建区块 → 无过渡突变。
+    for (const c of this.chunks.values()) {
+      if (!c.micro || !c.micro.length) continue;
+      const near = Math.max(Math.abs(c.cx - cx), Math.abs(c.cz - cz)) <= 1;
+      if (c.microOn !== near) { c.microOn = near; for (const m of c.micro) m.visible = near; }
+    }
     // 小发现：轻微呼吸 + 地面光晕闪动
     for (const c of this.chunks.values()) {
       if (Math.abs(c.cx - cx) > 1 || Math.abs(c.cz - cz) > 1) continue;
       for (const p of c.picks) {
         const vis = !this.isPicked(p.id);
-        if (p.g.visible !== vis) p.g.visible = vis;
+        if (p.g.visible !== vis) { p.g.visible = vis; p.halo.visible = vis; }
         if (!vis) continue;
         // 小物件落在地上：只做很轻的呼吸（±0.5）和光晕明暗，不再上下飘在半空
         p.g.position.y = p.baseY + Math.sin(time * 1.6 + p.ph) * 0.5 + 0.3;
-        p.halo.scale.setScalar(30 * (0.92 + 0.10 * Math.sin(time * 2.4 + p.ph)));
+        p.halo.scale.setScalar(0.94 + 0.10 * Math.sin(time * 2.4 + p.ph));
       }
     }
     this.stats.chunks = this.chunks.size;

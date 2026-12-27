@@ -315,15 +315,18 @@ const waterFrag = `
     vec3 reflLin;
     if (uEnvOn > 0.5) {
       vec3 Rd = normalize(vec3(R.x, max(R.y, 0.035), R.z));
-      // 两个方向各采一次做轻度柔化（128² 立方体本身偏糊，正好接近波面打散的倒影）
-      vec3 envA = textureCube(tEnv, Rd).rgb;
-      vec3 envB = textureCube(tEnv, normalize(Rd + vec3(slope.x, 0.0, slope.y) * 0.16)).rgb;
-      vec3 envC = textureCube(tEnv, normalize(Rd + vec3(0.035, 0.0, -0.022))).rgb;
-      reflLin = (envA * 0.54 + envB * 0.30 + envC * 0.16);
-      // 重拍完成后与上一张倒影交叉淡入（uEnvBlend 0→1，约 0.5 秒）：消除每过一会的“硬跳”
+      // 三个方向轻度柔化（立方体分辨率低，正好接近波面打散的倒影）：新、旧倒影共用同一组方向与权重
+      vec3 Rd2 = normalize(Rd + vec3(slope.x, 0.0, slope.y) * 0.16);
+      vec3 Rd3 = normalize(Rd + vec3(0.035, 0.0, -0.022));
+      reflLin = textureCube(tEnv, Rd).rgb * 0.54 + textureCube(tEnv, Rd2).rgb * 0.30 + textureCube(tEnv, Rd3).rgb * 0.16;
+      /* 新旧倒影交叉淡入（uEnvBlend 0→1）。
+         ★ 旧倒影必须用「完全相同的 3 次采样与权重」：之前旧图只采 1 次 Rd，交换瞬间滤波方式一变，
+           即使 blend=0 画面也会突然变一下 —— 那就是「隔一会儿跳一次」的根因。
+         ★ smoothstep 缓动：起止速度为 0，淡入开始/结束都没有突兀的速度拐点。 */
       if (uEnvBlend < 0.999) {
-        vec3 envOld = textureCube(tEnvPrev, Rd).rgb;
-        reflLin = mix(envOld, reflLin, uEnvBlend);
+        vec3 oldR = textureCube(tEnvPrev, Rd).rgb * 0.54 + textureCube(tEnvPrev, Rd2).rgb * 0.30 + textureCube(tEnvPrev, Rd3).rgb * 0.16;
+        float w = uEnvBlend * uEnvBlend * (3.0 - 2.0 * uEnvBlend);
+        reflLin = mix(oldR, reflLin, w);
       }
     } else {
       vec3 skyRef = mix(uSkyHor, uSkyTop, smoothstep(0.04, 0.62, clamp(R.y, 0.0, 1.0)));

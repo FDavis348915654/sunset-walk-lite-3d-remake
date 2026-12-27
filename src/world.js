@@ -304,45 +304,97 @@ export function getGenChunk(cx, cz) {
   const objs = [];
   if (offC < BOUND + GENPAD) {
     const zd = zoneAt2(xc, zc), ff = flowerFieldAt2(xc, zc), near = offC < 430 ? 1 : 0;
-    // 树
-    const nTree = Math.round((0.4 + zd * (1 - ff * 0.5) * 1.7 + rnd() * 1.0) * (1 - Math.min(0.6, ff * 0.5)) + (near ? 0.5 + rnd() * 0.5 : 0));
-    for (let i = 0; i < nTree; i++) {
-      const z = z0 + rnd() * CG; let x = x0 + rnd() * CG;
+    /* 植被分布规律（v2.5.6，参考温带林 / 河岸带生态学实测）：
+       · 树「抱团」（温带林 >80% 树种聚集分布；母树周围种子掉落 + 菌根保护 → 同种小团）：母树 + 0~2 棵同种幼树
+         组成小团（株距 1.2~3.7m、幼树比母树矮小），团与团之间留空隙——不再均匀随机撒点；开阔草地只偶尔一棵孤树。
+       · 溪岸带（离水线按距离指数衰减，约 7m 内衰减完）：最贴水 0.2~3.6m 是湿生草/芦苇/蕨/喜湿野花，
+         0.7~6m 是灌木带，再往外才过渡到普通林地；沿弯曲水线走，不是均匀铺在区块里。
+       · 林缘（zd 0.25~0.75 的过渡区，edge = 4·zd·(1-zd)）：灌木带 + 更新小树苗 + 高草/野花增多（软边缘分级过渡）。
+       · 密林内部：花与高草少（光照少；草簇靠 vegetation.js 的树冠遮荫剔除），蕨类与耐阴小苗略多。
+       · 路旁（near）：矮草/野花/灌木偏多（受干扰的先锋草带）；高杆芦苇与树避开路肩；溪滩贴水线有砾石。 */
+    const edge = 4 * zd * (1 - zd);                  // 林缘强度：纯草地 / 纯密林 = 0，半林半草 = 1
+
+    // ---------- 树：母树 + 同种幼树小团（抱团分布） ----------
+    const nTreeT = Math.max(0, (0.4 + zd * (1 - ff * 0.5) * 1.7 + rnd() * 1.0) * (1 - Math.min(0.6, ff * 0.5)) + (near ? 0.5 + rnd() * 0.5 : 0));
+    const putTree = (x, z, h, r, seed) => {
       const px = pathX(z);
       if (Math.abs(x - px) < 90) x = px + (x >= px ? 1 : -1) * (92 + rnd() * 40);
-      objs.push({ t: "tree", x, z, h: 240 + rnd() * 130, r: 54 + rnd() * 30, seed: rnd() });
+      objs.push({ t: "tree", x, z, h, r, seed });
+      return x;
+    };
+    if (nTreeT >= 1.25) {
+      const nClump = Math.max(1, Math.round(nTreeT / 2.35));
+      for (let c = 0; c < nClump; c++) {
+        const mz = z0 + rnd() * CG;
+        const h0 = 240 + rnd() * 130, r0 = 54 + rnd() * 30, s0 = rnd();
+        const mx = putTree(x0 + rnd() * CG, mz, h0, r0, s0);
+        // 同种幼树 0~2 棵：围着母树（越近越密），株距 1.2~3.7m，个头比母树小
+        const nSat = rnd() < 0.22 ? 0 : (rnd() < 0.55 ? 1 : 2);
+        for (let k = 0; k < nSat; k++) {
+          const a = rnd() * TAU, d = 44 + Math.pow(rnd(), 1.35) * 88;
+          const sx = mx + Math.cos(a) * d, sz = mz + Math.sin(a) * d * 0.9;
+          if (sx < x0 - 24 || sx > x0 + CG + 24 || sz < z0 - 24 || sz > z0 + CG + 24) continue;
+          const sc = 0.76 + rnd() * 0.20;
+          putTree(sx, sz, h0 * sc, r0 * (0.78 + rnd() * 0.16), clamp(s0 + (rnd() - 0.5) * 0.09, 0, 1));
+        }
+      }
+    } else if (rnd() < nTreeT / 1.25) {
+      // 开阔草地里的孤树（老树，冠幅更大）
+      putTree(x0 + rnd() * CG, z0 + rnd() * CG, 270 + rnd() * 90, 64 + rnd() * 24, rnd());
     }
-    // 草簇
-    const nTuft = 8 + Math.floor((1 - zd) * 3 + rnd() * 3) + near * 3;
+    // ---------- 草簇（向阳草地；林缘略多；密林里大部分会被树冠遮荫剔除） ----------
+    const nTuft = 8 + Math.floor((1 - zd) * 3 + edge * 1.6 + rnd() * 3) + near * 3;
     for (let i = 0; i < nTuft; i++) {
       const z = z0 + rnd() * CG, x = x0 + rnd() * CG;
       if (Math.abs(x - pathX(z)) < HALF + 6) continue;
       objs.push({ t: "tuft", x, z, s: 0.7 + rnd() * 0.8, seed: rnd() });
     }
-    // 灌木
-    const nBush = Math.floor(zd * 1.4 + rnd() * 1.4 + (near ? 0.9 : 0));
+    // ---------- 灌木：林缘带（edge）+ 林内少量散生 ----------
+    const nBush = Math.floor(zd * 0.5 + edge * 1.15 + rnd() * 1.0 + (near ? 0.6 : 0));
     for (let i = 0; i < nBush; i++) {
       const z = z0 + rnd() * CG, x = x0 + rnd() * CG, s = 0.8 + rnd() * 0.6, seed = rnd();
       // 灌木冠幅大（半径 ≈ 26·s·1.12，最大 ~41）：整丛连边都不许压到路面/路肩（原来只按中心 < HALF+24，冠幅会伸进路面和长椅）
       if (Math.abs(x - pathX(z)) < HALF + 26 * s * 1.12 + 4) continue;
       objs.push({ t: "bush", x, z, s, seed });
     }
-    // 小树苗
-    const nSap = Math.floor(rnd() * (0.9 + zd * 0.9) + (near ? 0.4 : 0));
+    // ---------- 溪岸带（离水线指数衰减）：灌木 0.7~6m ----------
+    for (let i = 0; i < 4; i++) {
+      const z = z0 + rnd() * CG, sgn = rnd() < 0.5 ? -1 : 1;
+      const d = 26 + Math.pow(rnd(), 1.5) * 190;
+      const x = creekX(z) + sgn * (CREEK_HALF + d);
+      if (x < x0 || x >= x0 + CG) continue;
+      const s = 0.8 + rnd() * 0.6, seed = rnd();
+      if (Math.abs(x - pathX(z)) < HALF + 26 * s * 1.12 + 4) continue;
+      objs.push({ t: "bush", x, z, s, seed });
+    }
+    // ---------- 溪岸带：湿生高草 / 蕨 / 喜湿野花（贴水 0.15~3.7m） ----------
+    for (let i = 0; i < 7; i++) {
+      const z = z0 + rnd() * CG, sgn = rnd() < 0.5 ? -1 : 1;
+      const d = 5 + Math.pow(rnd(), 1.7) * 128;
+      const x = creekX(z) + sgn * (CREEK_HALF + d);
+      if (x < x0 || x >= x0 + CG) continue;
+      if (Math.abs(x - pathX(z)) < HALF + 10) continue;
+      const kind = rnd(), seed = rnd();
+      if (kind < 0.52) objs.push({ t: "reed", x, z, s: 0.8 + rnd() * 0.6, seed });
+      else if (kind < 0.78) objs.push({ t: "fern", x, z, s: 0.8 + rnd() * 0.7, seed });
+      else objs.push({ t: "flower", x, z, s: 0.8 + rnd() * 0.5, c: Math.floor(rnd() * 3), seed });
+    }
+    // ---------- 小树苗：林缘更新多（靠近林缘聚集） ----------
+    const nSap = Math.floor(rnd() * (0.7 + zd * 0.8) + edge * 1.3 + (near ? 0.35 : 0));
     for (let i = 0; i < nSap; i++) {
       const z = z0 + rnd() * CG, x = x0 + rnd() * CG;
       if (Math.abs(x - pathX(z)) < HALF + 16) continue;
       objs.push({ t: "sapling", x, z, s: 0.8 + rnd() * 0.5, seed: rnd() });
     }
-    // 芦苇 / 高草丛
-    const nReed = Math.floor(rnd() * (1.2 + (1 - zd) * 2.0) + (near ? 0.9 : 0));
+    // ---------- 芦苇 / 高草丛（低洼湿地） ----------
+    const nReed = Math.floor(rnd() * (0.9 + (1 - zd) * 1.7) + edge * 0.8 + (near ? 0.8 : 0));
     for (let i = 0; i < nReed; i++) {
       const z = z0 + rnd() * CG, x = x0 + rnd() * CG;
       if (Math.abs(x - pathX(z)) < HALF + 10) continue;
       objs.push({ t: "reed", x, z, s: 0.8 + rnd() * 0.6, seed: rnd() });
     }
-    // 蕨类
-    const nFern = Math.floor(rnd() * (1.4 + zd * 1.6) + (near ? 0.3 : 0));
+    // ---------- 蕨类（喜阴湿）：林内与林缘多，开阔地少 ----------
+    const nFern = Math.floor(rnd() * (1.0 + zd * 1.6 + edge * 0.8) + (near ? 0.2 : 0));
     for (let i = 0; i < nFern; i++) {
       const z = z0 + rnd() * CG, x = x0 + rnd() * CG;
       if (Math.abs(x - pathX(z)) < HALF + 8) continue;
@@ -374,10 +426,17 @@ export function getGenChunk(cx, cz) {
         objs.push({ t: "flower", x: fx, z: fz, s: 0.8 + rnd() * 0.5, c: cc, seed: rnd() });
       }
     }
-    // 石头
+    // ---------- 石头：散石 + 溪滩砾石（贴水线 0.1~1.5m） ----------
     if (rnd() < 0.25) {
       const z = z0 + rnd() * CG, x = x0 + rnd() * CG, s = 0.7 + rnd() * 0.7, seed = rnd();
       if (Math.abs(x - pathX(z)) >= HALF + 17 * s * 1.1 + 4) objs.push({ t: "rock", x, z, s, seed });
+    }
+    for (let i = 0; i < 2; i++) {
+      const z = z0 + rnd() * CG, sgn = rnd() < 0.5 ? -1 : 1, s = 0.5 + rnd() * 0.55;
+      const x = creekX(z) + sgn * (CREEK_HALF + 4 + rnd() * 50);
+      if (x < x0 || x >= x0 + CG) continue;
+      if (Math.abs(x - pathX(z)) < HALF + 17 * s * 1.1 + 4) continue;
+      objs.push({ t: "rock", x, z, s, seed: rnd() });
     }
   }
   // 植被避让道路物件：长椅/路灯/路牌/小发现周围按「外廓 + 植物冠幅」剔除相撞的植被（防止穿模）
