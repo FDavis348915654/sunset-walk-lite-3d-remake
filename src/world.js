@@ -407,6 +407,48 @@ export function getGenChunk(cx, cz) {
 const genFocus = { cx: 0, cz: 0 };
 export function setGenFocus(x, z) { genFocus.cx = Math.floor(x / CG); genFocus.cz = Math.floor(z / CG); }
 
+/* ------------------------------ 临崖护栏（v2.5.0） ------------------------------
+   现实里路外侧落差大的路段要装护栏。世界里“临崖”取路肩外 3~125 单位的最大落差：
+   溪谷侧（左）常年在路面下 14~30（约 0.4~0.8 m，坡脚是小溪），右侧临河/湖处偶有落差。
+   护栏按 26 单位一个模块沿路生成（vegetation.js 用 fenceModules() 建木栅栏），
+   大落差一侧才有；长椅/路牌/路灯/小发现附近留缺口可进出；行走时 main.js 用 fenceAt() 挡住。 */
+export const FENCE_STEP = 52;
+export function roadDropAt(z, side) {
+  const px = pathX(z), h0 = groundH(px + side * (HALF + 3), z);
+  let mn = h0;
+  for (const d of [12, 22, 34, 50, 70, 95, 125]) { const h = groundH(px + side * (HALF + d), z); if (h < mn) mn = h; }
+  return h0 - mn;
+}
+/** 模块附近（世界 z ±34）该侧有没有道路物件：有则护栏留缺口（长椅/小发现能走过去坐/捡） */
+function fencePropGap(zc, side) {
+  const c0 = Math.floor((zc - 40) / CH), c1 = Math.floor((zc + 40) / CH);
+  for (let cz = c0; cz <= c1; cz++) for (const o of roadObjs(cz)) {
+    if ((o.x - pathX(o.z) > 0 ? 1 : -1) !== side) continue;
+    const dz = Math.abs(o.z - zc);
+    if (o.t === "bench" ? dz < 58 : o.t === "pick" ? dz < 30 : dz < 28) return true;
+  }
+  return false;
+}
+/** 第 k 个护栏模块（z ∈ [k*FENCE_STEP, (k+1)*FENCE_STEP]）在 side 侧是否存在（side: -1 左/溪谷侧，+1 右/河湖侧） */
+export function fenceModule(k, side) {
+  const zc = (k + 0.5) * FENCE_STEP;
+  const th = side < 0 ? 14 : 13;
+  return roadDropAt(zc, side) >= th && !fencePropGap(zc, side);
+}
+/** 行走碰撞：世界 z 处 side 侧有没有护栏 */
+export function fenceAt(z, side) { return fenceModule(Math.floor(z / FENCE_STEP), side); }
+/** 收集中心落在 [z0, z1) 内的护栏模块（给区块建几何用）；next 表示同侧下一模块是否存在（决定要不要补收尾桩） */
+export function fenceModules(z0, z1, out) {
+  out = out || [];
+  const k0 = Math.floor(z0 / FENCE_STEP) - 1, k1 = Math.floor(z1 / FENCE_STEP) + 1;
+  for (let k = k0; k <= k1; k++) {
+    const zc = (k + 0.5) * FENCE_STEP;
+    if (zc < z0 || zc >= z1) continue;
+    for (const side of [-1, 1]) if (fenceModule(k, side)) out.push({ k, side, z0: k * FENCE_STEP, z1: (k + 1) * FENCE_STEP, next: fenceModule(k + 1, side) });
+  }
+  return out;
+}
+
 /* ------------------------------ 天空与时间 ------------------------------ */
 export const SKY_K = [
   { t: 0.00, top: [8, 14, 40], mid: [16, 26, 60], hor: [30, 40, 80], amb: 0.18, night: 1 },

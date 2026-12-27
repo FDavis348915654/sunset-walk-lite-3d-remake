@@ -75,38 +75,67 @@ export function terrainSurfH(x, z) {
 }
 
 const _c = new THREE.Color();
-function terrainColor(x, z, h, px, out) {
+const ss = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+/* 地表配色（v2.5.0 重写）：不再是一整片“傻绿”，按多尺度地貌噪声 + 林下/向阳 + 坡度 + 花海 + 岸边分区块上色：
+   - 大区域冷暖：冷深绿 ↔ 鲜草绿；向阳开阔地更黄绿、瘦地/坡顶有干草斑（暖黄褐）
+   - 密林下（zoneAt2 高）：更深更冷的林下绿 + 零星枯叶褐
+   - 陡坡：草少露干土/岩色（坡越陡越偏土褐）——由 _buildSection 传入坡度 slope
+   - 花海区：浅暖黄绿；路肩：土色过渡；溪/河岸：泥沙 + 靠水的湿绿
+   颜色整体比旧版降一点荧光感（旧基色 124,168,98 偏高饱和）。 */
+function terrainColor(x, z, h, px, slope, out) {
   const zd = zoneAt2(x, z), ff = flowerFieldAt2(x, z);
-  const n = Math.sin(x * 0.071 + z * 0.053) * 0.5 + 0.5;
-  const n2 = Math.sin(x * 0.013 + z * 0.017 + 1.3) * 0.5 + 0.5;
-  // 大块暖干草 / 冷深绿斑块：打破整片均匀绿，和远山、树冠的冷暖层次呼应
-  const patchW = Math.sin(x * 0.029 + z * 0.021 + 1.7) * 0.5 + 0.5;
-  const patchC = Math.sin(x * 0.012 - z * 0.025 + 0.4) * 0.5 + 0.5;
-  const fine = Math.sin(x * 0.21 + Math.sin(z * 0.17) * 1.4) * Math.sin(z * 0.19 - x * 0.11) * 0.5 + 0.5;
-  let c = mix([124, 168, 98], [86, 136, 84], clamp(zd * 0.62 + n2 * 0.22 - 0.08, 0, 1));
-  c = mix(c, [150, 182, 100], ff * 0.34);
-  c = mix(c, [158, 172, 108], patchW * 0.15);
-  c = mix(c, [82, 128, 88], patchC * 0.12);
-  c = mix(c, [138, 176, 102], (fine - 0.5) * 0.16);
+  const n1 = Math.sin(x * 0.0071 + z * 0.0083 + 0.6) * 0.5 + Math.sin(z * 0.0052 - x * 0.0039 + 2.1) * 0.5;   // 大块（~400-600u）
+  const n2 = Math.sin(x * 0.021 - z * 0.017 + 1.3 + Math.sin(z * 0.009) * 1.2) * 0.5 + 0.5;                     // 中块（~120-200u）
+  const n3 = Math.sin(x * 0.071 + z * 0.053) * 0.5 + 0.5;                                                         // 细块（~40-60u）
+  const n4 = Math.sin(x * 0.21 + Math.sin(z * 0.17) * 1.4) * Math.sin(z * 0.19 - x * 0.11) * 0.5 + 0.5;          // 细纹（~12-20u）
+  // 基础草色：背阴处深冷绿 → 向阳处鲜草绿
+  let c = mix([76, 118, 84], [102, 146, 90], clamp(0.5 + n1 * 0.55, 0, 1));
+  // 中块：开阔地向阳更黄绿；瘦地偏干草黄褐
+  c = mix(c, [138, 164, 96], clamp(n2 * 0.95 + (1 - zd) * 0.32 - 0.30, 0, 1) * 0.72);
+  c = mix(c, [178, 164, 106], clamp(-n1 * 0.7 + n2 * 0.45 - 0.05, 0, 1) * 0.74);
+  // 零星裸土斑（草皮稀疏处露土：n3 亮块 ∩ n2 适中）
+  c = mix(c, [158, 138, 100], clamp((n3 - 0.58) * 3.0, 0, 1) * clamp(n2 * 1.1 - 0.22, 0, 1) * 0.52);
+  // 密林下：深冷绿 + 零星枯叶褐（林下光照少、落叶多）
+  const forest = clamp((zd - 0.42) / 0.50, 0, 1);
+  c = mix(c, [58, 98, 76], forest * 0.58);
+  c = mix(c, [116, 102, 74], forest * clamp(n2 * 0.9 - 0.05, 0, 1) * 0.34);
+  // 花海区：浅暖黄绿（成片小野花远看泛黄）
+  c = mix(c, [156, 176, 104], ff * 0.36);
+  // 陡坡：草皮挂不住，露干土 / 岩色
+  const sl = clamp((slope - 0.32) / 0.85, 0, 1);
+  c = mix(c, [148, 130, 96], sl * 0.58);
+  c = mix(c, [120, 110, 84], clamp((slope - 1.05) / 1.1, 0, 1) * 0.45);
+  // 细纹明暗：打散大列距上的平涂感
+  c = mix(c, [122, 158, 100], (n3 - 0.5) * 0.26 + (n4 - 0.5) * 0.16);
   // 路肩：由土色过渡到草色
   const off = Math.abs(x - px);
-  if (off < HALF + 18) c = mix([170, 152, 112], c, clamp((off - HALF + 2) / 18, 0.18, 1));
-  // 溪岸 / 河岸 / 水下：泥沙色 + 靠水边的湿地暗绿
+  if (off < HALF + 18) c = mix([172, 152, 112], c, clamp((off - HALF + 2) / 18, 0.16, 1));
+  // 溪岸 / 河岸 / 水下（v2.5.1 重写）：从草 → 湿绿岸带 → 砂石滩 → 湿沙（水线附近压暗）→ 水下河床（暗淤泥）逐级过渡
   {
     const dc = Math.abs(x - creekX(z));
-    if (dc < CREEK_HALF + 34) {
-      const k = clamp((creekSurf(z) + 9 - h) / 14, 0, 1);
-      c = mix(c, [140, 132, 104], clamp((CREEK_HALF + 14 - dc) / 24, 0, 1) * 0.5 + k * 0.32);
-      c = mix(c, [96, 132, 92], clamp(1 - Math.abs(dc - CREEK_HALF - 20) / 14, 0, 1) * 0.22);
+    if (dc < CREEK_HALF + 44) {
+      const surf = creekSurf(z), above = h - surf;
+      c = mix(c, [146, 136, 108], ss(CREEK_HALF + 32, CREEK_HALF + 2, dc) * 0.58);          // 砂石滩
+      c = mix(c, [90, 128, 90], clamp(1 - Math.abs(dc - CREEK_HALF - 24) / 14, 0, 1) * 0.22); // 滩外湿绿岸带
+      const wet = 1 - ss(0.8, 7.5, above);                                                  // 水线上 7.5 单位内是湿沙
+      c = mix(c, [88, 80, 64], wet * 0.68);
+      { const dk = 1 - 0.18 * wet; c = [c[0] * dk, c[1] * dk, c[2] * dk]; }   // ★ c 是 [r,g,b] 数组，不能 c *= 数（会变 NaN）
+      const sub = 1 - ss(-3.5, 0.0, above);                                                 // 水下：暗淤泥 + 浅色砂石（透过浅水可见）
+      c = mix(c, mix([70, 76, 60], [120, 108, 82], clamp(n3 * 0.6 + n4 * 0.5, 0, 1)), sub * 0.80);
     }
     const dr = Math.abs(x - riverX(z)), rw = riverHalf(z);
-    if (dr < rw + 30) {
-      const k = clamp((riverSurf(z) + 8 - h) / 14, 0, 1);
-      c = mix(c, [134, 132, 112], clamp((rw + 8 - dr) / 22, 0, 1) * 0.42 + k * 0.32);
-      c = mix(c, [92, 126, 96], clamp(1 - Math.abs(dr - rw - 22) / 14, 0, 1) * 0.20);
+    if (dr < rw + 42) {
+      const surf = riverSurf(z), above = h - surf;
+      c = mix(c, [150, 142, 120], clamp((rw + 30 - dr) / 36, 0, 1) * 0.52);                 // 湖/河滩砂石
+      c = mix(c, [92, 128, 98], clamp(1 - Math.abs(dr - rw - 26) / 14, 0, 1) * 0.18);
+      const wet = 1 - ss(0.8, 7.5, above);
+      c = mix(c, [90, 84, 68], wet * 0.66);
+      { const dk = 1 - 0.17 * wet; c = [c[0] * dk, c[1] * dk, c[2] * dk]; }
+      const sub = 1 - ss(-3.5, 0.0, above);
+      c = mix(c, mix([68, 78, 66], [114, 108, 86], clamp(n3 * 0.6 + n4 * 0.5, 0, 1)), sub * 0.78);
     }
   }
-  const v = 0.94 + n * 0.11;
+  const v = 0.95 + (n3 - 0.5) * 0.09 + (n4 - 0.5) * 0.05;
   out[0] = clamp(c[0] * v, 0, 255); out[1] = clamp(c[1] * v, 0, 255); out[2] = clamp(c[2] * v, 0, 255);
 }
 
@@ -202,6 +231,7 @@ function roadTexture() {
 
 /* 给 Lambert 材质注入：世界坐标多频颗粒 + 冷暖大斑（打散顶点色在大列距上的色带）+ 云影 */
 function grainMat(mat, amp, key) {
+  const pk = Math.min(1, amp / 0.07);   // 色斑强度：地形 1.0、土路 0.64（土路别被染成绿/太黄）
   mat.onBeforeCompile = (sh) => {
     sh.uniforms.uCloudT = ATM.uCloudT; sh.uniforms.uCloudSh = ATM.uCloudSh;
     sh.vertexShader = "varying vec3 vShW;\n" + sh.vertexShader.replace("#include <begin_vertex>",
@@ -212,10 +242,21 @@ function grainMat(mat, amp, key) {
       " float _m2 = sin(vShW.x * 0.57 + vShW.z * 0.43) * sin(vShW.z * 0.51 - vShW.x * 0.37);\n" +
       " float _m3 = sin(vShW.x * 0.041 + vShW.z * 0.033) * sin(vShW.z * 0.047 + 1.3);\n" +
       " float _m4 = sin(vShW.x * 1.13 + sin(vShW.z * 0.87) * 1.9) * sin(vShW.z * 1.07 - vShW.x * 0.77);\n" +
-      " diffuseColor.rgb *= 1.0 + (_m1 * 0.55 + _m2 * 0.25 + _m3 * 0.60 + _m4 * 0.16) * " + amp.toFixed(3) + ";\n" +
+      " float _m5 = sin(vShW.x * 0.013 + vShW.z * 0.017 + 1.7) * sin(vShW.z * 0.011 - vShW.x * 0.009 + 0.4);\n" +
+      " float _m6 = sin(vShW.x * 0.093 + sin(vShW.z * 0.061) * 1.6) * sin(vShW.z * 0.087 - vShW.x * 0.071 + 1.1);\n" +
+      " // 中尺度（~20-80 单位）斑驳：近景地面也能看到干草黄 / 深绿 / 嫩绿的成片变化，而不是一整片平绿\n" +
+      " float _m7 = sin(vShW.x * 0.31 + sin(vShW.z * 0.27) * 1.8) * sin(vShW.z * 0.29 - vShW.x * 0.21 + 1.1);\n" +
+      " float _m8 = sin(vShW.x * 0.083 + vShW.z * 0.067 + 1.9) * sin(vShW.z * 0.071 - vShW.x * 0.059 + 0.3);\n" +
+      " diffuseColor.rgb *= 1.0 + (_m1 * 0.55 + _m2 * 0.25 + _m3 * 0.60 + _m4 * 0.16 + _m6 * 0.10 + (_m7 * 0.075 + _m8 * 0.06) * " + pk.toFixed(3) + ") * " + amp.toFixed(3) + ";\n" +
+      " diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.18, 1.10, 0.86), smoothstep(0.15, 0.85, _m8) * " + (0.26 * pk).toFixed(3) + ");\n" +
+      " diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.86, 0.98, 0.92), smoothstep(0.15, 0.85, -_m8) * " + (0.24 * pk).toFixed(3) + ");\n" +
+      " diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.22, 1.14, 0.82), smoothstep(0.25, 0.9, _m7) * " + (0.24 * pk).toFixed(3) + ");\n" +
       " // 大块暖草 / 冷湿绿的着色斑（世界尺度，和顶点色互补）\n" +
       " diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.10, 1.05, 0.86), smoothstep(0.15, 0.8, _m3) * 0.42);\n" +
       " diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.88, 0.99, 0.92), smoothstep(0.15, 0.8, -_m3) * 0.40);\n" +
+      " // 更大尺度的干草黄斑 / 苔绿湿斑（打破“傻绿”，远看地面有黄绿斑块）\n" +
+      " diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.30, 1.17, 0.72), smoothstep(0.05, 0.78, _m5) * " + (0.52 * pk).toFixed(3) + ");\n" +
+      " diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.78, 1.02, 0.88), smoothstep(0.05, 0.78, -_m5) * " + (0.40 * pk).toFixed(3) + ");\n" +
       GLSL_CLOUD);
   };
   mat.customProgramCacheKey = () => "grain-" + key;
@@ -223,21 +264,25 @@ function grainMat(mat, amp, key) {
 
 /* ------------------------------ 水面 shader ------------------------------ */
 const waterVert = `
-  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv;
+  attribute float aDepth;   // 水深（水面高度 − 水下地形高度），由地形网格顶点带下来
+  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth;
   void main(){
     vec4 wp = modelMatrix * vec4(position, 1.0);
-    vWorld = wp.xyz; vUv = uv;
+    vWorld = wp.xyz; vUv = uv; vDepth = aDepth;
     vec4 mv = viewMatrix * wp;
     vFogDepth = -mv.z;
     gl_Position = projectionMatrix * mv;
   }`;
 const waterFrag = `
-  uniform vec3 uCol, uLight, uSkyTop, uSkyHor, uFogColor, uSunDir, uSunCol, uCamPos;
-  uniform float uTime, uFogNear, uFogFar, uFlow, uOpacity, uSunStr, uWave;
-  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv;
+  uniform vec3 uCol, uLight, uSkyTop, uSkyHor, uFogColor, uSunDir, uSunCol, uCamPos, uVegA, uVegB;
+  uniform float uTime, uFogNear, uFogFar, uFlow, uOpacity, uSunStr, uWave, uEnvOn;
+  uniform samplerCube tEnv;
+  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth;
   void main(){
     vec3 V = normalize(uCamPos - vWorld);
     float t = uTime, px = vWorld.x, pz = vWorld.z, ws = uWave;
+    float dep = max(vDepth, 0.0);            // 0 岸边 → ~6 中心（世界单位）
+    float deepK = smoothstep(0.35, 4.2, dep); // 0 浅水 → 1 深水
     /* 舒缓的水波法线：6 组传播方向/波长各不相同的正弦小波，坡度按各自波矢方向矢量叠加
        （不是几个共用相位的标量波——那种写法会把水面变成一条条平行条纹）。
        两组低频弯折 w1/w2 让波峰线自然弯曲；uFlow 很慢：溪水约 0.85 m/s、河水约 0.6 m/s。 */
@@ -259,34 +304,64 @@ const waterFrag = `
     /* 水面“风斑”：成片的地方起皱、成片的地方平静如镜；远处细碎波纹逐渐被平均掉 → 更像镜面 */
     float gust = 0.42 + 0.58 * (0.5 + 0.5 * sin(px * 0.016 * ws + pz * 0.012 * ws + 1.1 + 1.4 * sin(pz * 0.0065 * ws - px * 0.008 * ws + 2.7)));
     slope *= gust * mix(0.38, 1.0, smoothstep(900.0, 120.0, vFogDepth));
+    // 浅水区波纹小（贴岸几乎被岸线抹平）、越往深处波纹越足
+    slope *= mix(0.28, 1.0, smoothstep(0.25, 3.2, dep));
     vec3 n = normalize(vec3(slope.x, 1.0, slope.y));
-    /* 天空反射：用反射方向近似天色（顶端天色 → 地平线色），再叠太阳方向的暖光 */
     vec3 R = reflect(-V, n);
-    vec3 refl = mix(uSkyHor, uSkyTop, smoothstep(0.0, 0.55, clamp(R.y, 0.0, 1.0)));
-    float sunRef = max(dot(R, uSunDir), 0.0);
-    refl += uSunCol * (pow(sunRef, 6.0) * 0.24 + pow(sunRef, 42.0) * 0.85) * uSunStr;
-    /* 菲涅耳：掠射看反射为主、俯视看水体色 */
-    float fres = clamp(0.03 + 0.97 * pow(1.0 - max(dot(n, V), 0.0), 4.0), 0.0, 1.0);
-    /* 近岸浅水偏亮、中央水深偏沉 */
+    /* 倒影（v2.5.2）：环境立方体贴图 = 水面附近实拍的一圈场景（天空穹顶 / 云 / 晚霞 / 远山 / 岸边树线 / 路灯…），
+       R 被波法线扰动 → 倒影随波晃动；颜色与天空实时一致（同一帧渲染结果，走同一套后期）。
+       uEnvOn=0 时用解析近似（第一轮立方体面拍完前 / 设备不支持半浮点渲染目标）。 */
+    vec3 reflLin;
+    if (uEnvOn > 0.5) {
+      vec3 Rd = normalize(vec3(R.x, max(R.y, 0.035), R.z));
+      // 两个方向各采一次做轻度柔化（128² 立方体本身偏糊，正好接近波面打散的倒影）
+      vec3 envA = textureCube(tEnv, Rd).rgb;
+      vec3 envB = textureCube(tEnv, normalize(Rd + vec3(slope.x, 0.0, slope.y) * 0.16)).rgb;
+      vec3 envC = textureCube(tEnv, normalize(Rd + vec3(0.035, 0.0, -0.022))).rgb;
+      reflLin = (envA * 0.54 + envB * 0.30 + envC * 0.16);
+    } else {
+      vec3 skyRef = mix(uSkyHor, uSkyTop, smoothstep(0.04, 0.62, clamp(R.y, 0.0, 1.0)));
+      float az = atan(R.z, R.x);
+      float tl = sin(az * 3.0 + 0.7 + vWorld.z * 0.0007) * 0.5 + sin(az * 7.0 - 1.3 + vWorld.z * 0.004) * 0.3 + sin(az * 13.0 + 2.1) * 0.2;
+      vec3 treeRef = mix(uVegA, uVegB, clamp(tl * 0.5 + 0.5, 0.0, 1.0));
+      treeRef *= 0.84 + 0.16 * sin(tl * 9.0 + 1.7);
+      float treeBand = 1.0 - smoothstep(0.07, 0.36, R.y);
+      float gaps = 0.5 + 0.5 * (sin(az * 5.0 + vWorld.x * 0.002) * 0.6 + sin(az * 11.0 + 1.3) * 0.4);
+      vec3 refl = mix(skyRef, treeRef, clamp(treeBand * (0.38 + 0.48 * gaps), 0.0, 0.86));
+      float bankK = 1.0 - smoothstep(0.4, 3.2, dep);
+      refl = mix(refl, refl * vec3(0.60, 0.76, 0.62), bankK * 0.55);
+      reflLin = pow(max(refl, 0.0), vec3(2.2));
+    }
+    /* 菲涅耳（物理形式）：掠射角反射趋近全反、俯视主要看水体与浅水底；浅水区整体反光弱（看得到水底） */
+    float cosV = max(dot(n, V), 0.0);
+    float fres = clamp(0.02 + 0.98 * pow(1.0 - cosV, 5.0), 0.0, 1.0) * mix(0.30, 1.0, deepK);
+    /* 水体本色随深度过渡：贴岸浅水偏亮偏暖（沙绿、半透出河床），中央深水偏沉偏暗 */
     float edge = min(vUv.x, 1.0 - vUv.x);
     float shallow = 1.0 - smoothstep(0.0, 0.24, edge);
-    vec3 body = mix(uCol, uLight, shallow * 0.32);
+    vec3 body = mix(uCol, uLight, clamp((1.0 - deepK) * 0.58 + shallow * 0.14, 0.0, 0.9));
     // 俯视也能看到水下的柔和明暗斑纹（交叉波乘积 → 斑块状），不至于是一整块平色
     body += uLight * (0.5 + 0.5 * (a3 * a4 + a2 * a5)) * 0.055;
     body += uLight * (0.5 + 0.5 * (a1 * a5 + a2 * a4)) * 0.030;
-    /* 太阳波光 + 顺流柔光 */
-    float glint = pow(max(dot(R, uSunDir), 0.0), 90.0) * 1.6 + pow(sunRef, 20.0) * 0.16;
-    float ripple = 0.55 + 0.45 * (a3 * a5 + a4 * a6);
-    vec3 col = mix(body, refl, fres * 0.72);
-    col += uSunCol * glint * ripple * uSunStr;
-    /* 岸线细浪：很淡的一线亮边，随水流缓慢呼吸 */
-    float foamWave = 0.5 + 0.5 * sin(pz * 0.09 - t * uFlow * 1.6 + sin(px * 0.08) * 2.0);
-    float foam = (1.0 - smoothstep(0.0, 0.085, edge)) * (0.45 + 0.55 * foamWave);
-    col = mix(col, mix(uLight, uSunCol, 0.25), foam * 0.30);
+    vec3 colL = mix(pow(max(body, 0.0), vec3(2.2)), reflLin, fres);
+    /* 太阳波光：锐利的小亮斑叠在倒影上（波峰闪动），比立方体分辨率能给出的亮斑高光更“闪” */
+    float sunRef = max(dot(R, uSunDir), 0.0);
+    float glint = pow(sunRef, 200.0) * 1.7 + pow(sunRef, 40.0) * 0.055;
+    float ripple = 0.62 + 0.38 * (a3 * a5 + a4 * a6);
+    colL += pow(max(uSunCol, 0.0), vec3(2.2)) * glint * ripple * uSunStr * 1.5;
+    /* 岸线：浅水处一圈随波轻拍的白色浪沫（按水深分布，沿水线断续起伏） */
+    float lap = 0.5 + 0.5 * sin(pz * 0.115 - t * uFlow * 1.9 + sin(px * 0.09) * 2.2 + dep * 1.4)
+              + 0.28 * sin(px * 0.21 + pz * 0.17 - t * 0.8);
+    float foam = smoothstep(1.45, 0.25, dep) * clamp(lap, 0.0, 1.25);
+    vec3 foamS = mix(uLight, uSunCol, 0.20) * 1.04;
+    colL = mix(colL, pow(max(foamS, 0.0), vec3(2.2)), clamp(foam * 0.40, 0.0, 0.52));
+    /* 雾：远处水面融进雾色（线性空间） */
     float f = smoothstep(uFogNear, uFogFar, vFogDepth);
-    col = mix(col, uFogColor, f);
-    // 输出线性光，交给 post 统一 tone map + sRGB
-    gl_FragColor = vec4(pow(max(col, 0.0), vec3(2.2)), uOpacity);
+    colL = mix(colL, pow(max(uFogColor, 0.0), vec3(2.2)), f);
+    /* 水岸过渡：贴岸水深→0 处逐渐透明（透出水下湿沙 / 河床的暗色），水与岸不再是一条生硬的分界线；
+       浅水整片也偏透（能看清河床的沙石/淤泥），只有深水才接近不透明 */
+    float aEdge = smoothstep(0.0, 1.05, dep + 0.12 * sin(px * 0.23 + pz * 0.19 - t * 1.0));
+    float aShallow = mix(0.30, 1.0, smoothstep(0.15, 3.4, dep));
+    gl_FragColor = vec4(colL, uOpacity * aEdge * aShallow);
   }`;
 
 
@@ -315,7 +390,9 @@ export class TerrainSystem {
         uSunDir: { value: new THREE.Vector3(0, 0.3, 1) }, uSunCol: { value: new THREE.Vector3(1, 0.85, 0.65) },
         uCamPos: { value: new THREE.Vector3(0, 0, 0) }, uSunStr: { value: 1 },
         uFogColor: { value: new THREE.Vector3(1, 1, 1) }, uTime: { value: 0 },
-        uFogNear: { value: 130 }, uFogFar: { value: 1180 }, uFlow: { value: 34 }, uOpacity: { value: 0.9 }, uWave: { value: 1 }
+        uFogNear: { value: 130 }, uFogFar: { value: 1180 }, uFlow: { value: 34 }, uOpacity: { value: 0.9 }, uWave: { value: 1 },
+        uVegA: { value: new THREE.Vector3(0.05, 0.11, 0.05) }, uVegB: { value: new THREE.Vector3(0.18, 0.19, 0.08) },
+        uEnvOn: { value: 0 }, tEnv: { value: null }   // 环境立方体贴图倒影（v2.5.2，见 reflect.js）
       },
       vertexShader: waterVert, fragmentShader: waterFrag
     });
@@ -334,15 +411,28 @@ export class TerrainSystem {
     const rows = ROWS + 1;
     const vCount = rows * NCOL;
     const pos = new Float32Array(vCount * 3), col = new Float32Array(vCount * 3);
+    const hs = this._hs || (this._hs = new Float32Array(vCount)), xs = this._xs || (this._xs = new Float32Array(vCount));
     for (let r = 0; r < rows; r++) {
       const z = z0 + r * DZ, px = pathX(z);
       const n = columnsAt(z, cols);
       for (let cIdx = 0; cIdx < NCOL; cIdx++) {
         const off = cols[Math.min(cIdx, n - 1)];
         const x = px + off, h = groundH(x, z);
-        terrainColor(x, z, h, px, rgb);
-        const o = (r * NCOL + cIdx) * 3;
+        const vi = r * NCOL + cIdx, o = vi * 3;
         pos[o] = x; pos[o + 1] = h; pos[o + 2] = z;
+        hs[vi] = h; xs[vi] = x;
+      }
+    }
+    // 第二遍：由高度网格算坡度（中心差分）→ 上色（陡坡露土、林下/向阳草色不同、干草斑……）
+    for (let r = 0; r < rows; r++) {
+      const z = z0 + r * DZ, px = pathX(z);
+      for (let cIdx = 0; cIdx < NCOL; cIdx++) {
+        const vi = r * NCOL + cIdx, o = vi * 3;
+        const cl = cIdx > 0 ? cIdx - 1 : cIdx, cr = cIdx < NCOL - 1 ? cIdx + 1 : cIdx;
+        const ru = r > 0 ? r - 1 : r, rd = r < rows - 1 ? r + 1 : r;
+        const gx = (hs[r * NCOL + cr] - hs[r * NCOL + cl]) / Math.max(1, xs[r * NCOL + cr] - xs[r * NCOL + cl]);
+        const gz = (hs[rd * NCOL + cIdx] - hs[ru * NCOL + cIdx]) / Math.max(1, (rd - ru) * DZ);
+        terrainColor(xs[vi], z, hs[vi], px, Math.sqrt(gx * gx + gz * gz), rgb);
         _c.setRGB(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, THREE.SRGBColorSpace);
         col[o] = _c.r; col[o + 1] = _c.g; col[o + 2] = _c.b;
       }
@@ -393,12 +483,13 @@ export class TerrainSystem {
     /* —— 小溪水面 —— */
     {
       const W = CREEK_HALF * WATER_EDGE, UC = [-1, -0.5, 0, 0.5, 1];
-      const p = new Float32Array(rows * UC.length * 3), uv = new Float32Array(rows * UC.length * 2), id = [];
+      const p = new Float32Array(rows * UC.length * 3), uv = new Float32Array(rows * UC.length * 2), dep = new Float32Array(rows * UC.length), id = [];
       for (let r = 0; r < rows; r++) {
         const z = z0 + r * DZ, cx = creekX(z), y = creekSurf(z);
         for (let i = 0; i < UC.length; i++) {
-          const o = (r * UC.length + i) * 3;
-          p[o] = cx + UC[i] * W; p[o + 1] = y; p[o + 2] = z;
+          const x = cx + UC[i] * W, o = (r * UC.length + i) * 3;
+          p[o] = x; p[o + 1] = y; p[o + 2] = z;
+          dep[r * UC.length + i] = Math.max(0, y - groundH(x, z));      // 水深：水面 − 水下地形
           uv[(r * UC.length + i) * 2] = (UC[i] + 1) * 0.5; uv[(r * UC.length + i) * 2 + 1] = z / 60;
           if (r < ROWS && i < UC.length - 1) {
             const a = r * UC.length + i, b = a + 1, c2 = a + UC.length, d = c2 + 1;
@@ -409,21 +500,24 @@ export class TerrainSystem {
       const cg = new THREE.BufferGeometry();
       cg.setAttribute("position", new THREE.BufferAttribute(p, 3));
       cg.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+      cg.setAttribute("aDepth", new THREE.BufferAttribute(dep, 1));
       cg.setIndex(id); cg.computeBoundingSphere();
       const creek = new THREE.Mesh(cg, this.creekMat);
       creek.renderOrder = 2; creek.matrixAutoUpdate = false;
+      creek.layers.set(2);   // 只给主相机看（主相机启用 layer 2）；倒影相机只看 layer 0 → 倒影里不出现水面
       grp.add(creek);
     }
 
     /* —— 河流 / 湖泊水面 —— */
     {
       const RSTEP = 3, rrows = ROWS / RSTEP + 1, UC = [-1, -0.7, -0.35, 0, 0.35, 0.7, 1];
-      const p = new Float32Array(rrows * UC.length * 3), uv = new Float32Array(rrows * UC.length * 2), id = [];
+      const p = new Float32Array(rrows * UC.length * 3), uv = new Float32Array(rrows * UC.length * 2), dep = new Float32Array(rrows * UC.length), id = [];
       for (let r = 0; r < rrows; r++) {
         const z = z0 + r * RSTEP * DZ, rx = riverX(z), rw = riverHalf(z) * WATER_EDGE, y = riverSurf(z);
         for (let i = 0; i < UC.length; i++) {
-          const o = (r * UC.length + i) * 3;
-          p[o] = rx + UC[i] * rw; p[o + 1] = y; p[o + 2] = z;
+          const x = rx + UC[i] * rw, o = (r * UC.length + i) * 3;
+          p[o] = x; p[o + 1] = y; p[o + 2] = z;
+          dep[r * UC.length + i] = Math.max(0, y - groundH(x, z));
           uv[(r * UC.length + i) * 2] = (UC[i] + 1) * 0.5; uv[(r * UC.length + i) * 2 + 1] = z / 120;
           if (r < rrows - 1 && i < UC.length - 1) {
             const a = r * UC.length + i, b = a + 1, c2 = a + UC.length, d = c2 + 1;
@@ -434,9 +528,11 @@ export class TerrainSystem {
       const rg = new THREE.BufferGeometry();
       rg.setAttribute("position", new THREE.BufferAttribute(p, 3));
       rg.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+      rg.setAttribute("aDepth", new THREE.BufferAttribute(dep, 1));
       rg.setIndex(id); rg.computeBoundingSphere();
       const river = new THREE.Mesh(rg, this.riverMat);
       river.renderOrder = 2; river.matrixAutoUpdate = false;
+      river.layers.set(2);
       grp.add(river);
     }
 
@@ -461,6 +557,14 @@ export class TerrainSystem {
     for (const k of this.sections.keys()) if (k < lo - 2 || k > hi + 2) this._removeSection(k);
   }
 
+  /** 绑定/启用环境立方体贴图倒影（v2.5.2）：tex 为 CubeTexture，on=false 时走解析近似 */
+  setEnv(tex, on) {
+    for (const m of [this.creekMat, this.riverMat]) {
+      m.uniforms.tEnv.value = tex;
+      m.uniforms.uEnvOn.value = on ? 1 : 0;
+    }
+  }
+
   /** 水面/雾/天空反射与太阳波光随时间更新 */
   updateLook(sky, time, fogNear, fogFar, camPos, skyInfo) {
     const fg = fogCol(sky);
@@ -479,9 +583,13 @@ export class TerrainSystem {
       }
       if (camPos) u.uCamPos.value.copy(camPos);
       u.uTime.value = time; u.uFogNear.value = fogNear; u.uFogFar.value = fogFar;
+      // 反射里的“岸边树线”两色：常绿（深冷绿）↔ 暖秋（橄榄/金绿），随天色明暗
+      u.uVegA.value.copy(raw(mix(shade([50, 88, 58], sky.amb), sky.hor, 0.10)));
+      u.uVegB.value.copy(raw(mix(shade([112, 120, 64], sky.amb), sky.hor, 0.16)));
     };
-    set(this.creekMat, [94, 146, 168], [205, 232, 238], 0.22);
-    set(this.riverMat, [52, 104, 148], [190, 222, 236], 0.14);
+    // 水体本色压掉“纯蓝”：溪偏青绿、河湖偏青灰蓝，主要靠反射（天空 + 植被）出颜色
+    set(this.creekMat, [76, 122, 120], [200, 218, 196], 0.22);
+    set(this.riverMat, [50, 92, 102], [188, 208, 194], 0.14);
   }
 
   /** 供俯视点地图用的可拾取网格 */

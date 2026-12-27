@@ -10,13 +10,14 @@ import { buildAvatar, poseAvatar, PeerViews, AmbientLife, avatarMat } from "./ac
 import { createAudio } from "./audio.js";
 import { createNet, EMOTES } from "./net.js";
 import { PostFX } from "./post.js";
+import { EnvReflect } from "./reflect.js";
 
 /* 启动计时探针（加载速度分析用）：__walk.boot() 可查各阶段耗时 */
 const BOOT = { t0: performance.now(), marks: [], firstFrame: 0, frames: 0 };
 const mark = (n) => { BOOT.marks.push([n, +(performance.now() - BOOT.t0).toFixed(1)]); };
 mark("module");
 const $ = (id) => document.getElementById(id);
-const VER = "v2.4.2";
+const VER = "v2.5.2";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -44,10 +45,16 @@ mark("renderer+post");
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.Fog(0xffffff, 130, 1180);
+/* 水面环境倒影：低分辨率立方体贴图（实拍天空/云/远山/树线），每帧最多拍一个面（v2.5.2） */
+const envRefl = new EnvReflect(renderer, scene, { touch: TOUCH, hdr: post.hdr });
+let envOn = false;
 
 const camera = new THREE.PerspectiveCamera(63, vw / vh, 1.2, 9000);
 camera.rotation.order = "YXZ";
 const topCam = new THREE.PerspectiveCamera(36, vw / vh, 4, 9000);
+// layer 2 = 水面（倒影相机只看 layer 0，不把水面拍进倒影里）；layer 3 = 草/花/蕨等小植被（不进倒影拍摄）
+camera.layers.enable(2); topCam.layers.enable(2);
+camera.layers.enable(3); topCam.layers.enable(3);
 
 function resize() {
   vw = innerWidth; vh = innerHeight;
@@ -86,6 +93,7 @@ function save() {
 const sky = new SkySystem(scene, camera, quality);
 mark("sky");
 const terrain = new TerrainSystem(scene);
+terrain.setEnv(envRefl.texture, 0);   // 先解析近似；第一轮立方体面拍完后切到实拍倒影
 mark("terrain");
 const veg = new Vegetation(scene, { isPicked: (id) => picked.has(id), radius: TOUCH ? 2 : 3 });
 mark("veg");
@@ -110,7 +118,7 @@ const SIT_DUR = 0.52;
 const sitA = { x: 0, z: 0, yaw: 0 }, sitB = { x: 0, z: 0, yaw: 0 };
 let nearBench = null, nearPick = null;
 let started = false, lastStep = 0, captionT = 0, toastT = 0, lineTimer = 7, lineIdx = 0, hudT = 0;
-let autoWalk = false, autoSign = 1, edgeWarnT = 0, autoDirX = 0, autoDirZ = 1, viewLookT = 0;
+let autoWalk = false, autoSign = 1, edgeWarnT = 0, fenceWarnT = 0, autoDirX = 0, autoDirZ = 1, viewLookT = 0;
 let topView = settings.topView;
 let anim = 0, activeCam = camera, curSky = W.skyAt(clock), snapReq = false;
 let muted = settings.muted;
@@ -520,11 +528,22 @@ function update(dt) {
   if (moving) {
     const nx = cam.x + vx * sp * spd * dt, nz = cam.z + vz * sp * spd * dt;
     const pz = W.pathX(nz), off = nx - pz;
-    let hx = nx, hitWall = false;
-    if (Math.abs(off) > W.BOUND) { hx = pz + Math.sign(off) * W.BOUND; hitWall = true; }
+    let hx = nx, hitWall = false, hitFence = false;
+    // 临溪/陡坡一侧的木护栏：挡在路肩外 2.2（栏杆立在 4.2，不会穿进栏杆里）；留了缺口的长椅/小发现处不挡
+    const flim = W.HALF + 2.2;
+    if (Math.abs(off) > flim) {
+      const side = off > 0 ? 1 : -1;
+      if (W.fenceAt(nz, side)) { hx = pz + side * flim; hitFence = true; }
+    }
+    const off2 = hx - pz;
+    if (Math.abs(off2) > W.BOUND) { hx = pz + Math.sign(off2) * W.BOUND; hitWall = true; }
     const dx = hx - cam.x, dz = nz - cam.z, moved = Math.hypot(dx, dz);
     cam.x = hx; cam.z = nz;
     if (hitWall && anim - edgeWarnT > 8) { edgeWarnT = anim; say("已经到世界边缘了，再往外走会被空气墙挡住。", 3.5); }
+    if (hitFence) {
+      tapTarget = null;
+      if (anim - fenceWarnT > 6) { fenceWarnT = anim; say("护栏挡着——这边坡下是溪谷，走不过去。", 3.2); }
+    }
     if (moved > 1e-3) {
       distTotal += moved / W.SCALE; steps += moved / (0.78 * W.SCALE);
       bobPhase += moved * 0.086;   // 步频放缓：76 单位/秒 ≈ 1.04 个完整步态/秒（原来太快）
@@ -663,6 +682,17 @@ function render(dt) {
     time: anim, sunUV: _sunUV, sunVis: sunVisP, sunCol: _sunColLin,
     exposure: 1.08 + 0.60 * nightF, night: nightF
   });
+  /* 水面环境倒影：每帧最多拍 1 个立方体面（移动/天色/超时才拍）；第一轮拍完后水面改用实拍倒影。
+     拍摄点放在离玩家最近那片水的靠岸水面处（略高于水面）：对岸树线与天空按正确高度映进湖里。 */
+  {
+    const zc = cam.z, rx = W.riverX(zc), rw = W.riverHalf(zc), cx = W.creekX(zc);
+    const dR = Math.abs(cam.x - rx) - rw, dC = Math.abs(cam.x - cx) - W.CREEK_HALF;
+    let ex, ey;
+    if (dR <= dC) { ex = rx + Math.sign(cam.x - rx || 1) * Math.max(0, rw - 14); ey = W.riverSurf(zc) + 4; }
+    else { ex = cx + Math.sign(cam.x - cx || 1) * Math.max(0, W.CREEK_HALF - 4); ey = W.creekSurf(zc) + 3; }
+    envRefl.step(ex, zc, ey, clock, anim);
+    if (envRefl.ready && !envOn) { envOn = true; terrain.setEnv(envRefl.texture, 1); }
+  }
   if (snapReq) { snapReq = false; snapNow(); }
 }
 
@@ -792,6 +822,7 @@ window.__walk = {
       geometries: i.memory.geometries, textures: i.memory.textures,
       chunks: veg.stats.chunks, fog: [scene.fog.near, scene.fog.far],
       dpr: +quality.dpr.toFixed(2), res: +resScale.toFixed(2), post: true, hdr: post.hdr, lod: veg.stats.lod || null,
+      env: envRefl.ready ? 1 : 0, envFrames: envRefl.frames,
       ms: { upd: +frameMs.upd.toFixed(2), rnd: +frameMs.rnd.toFixed(2), js: +frameMs.js.toFixed(2), maxJs: +frameMs.maxJs.toFixed(1) }
     };
   },
@@ -821,5 +852,5 @@ window.__walk = {
       scale: h.object.scale ? [h.object.scale.x, h.object.scale.y, h.object.scale.z].map((v) => Math.round(v)) : null
     }));
   },
-  net, sky, terrain, veg, life, peers, cam, scene, renderer
+  net, sky, terrain, veg, life, peers, cam, scene, renderer, envRefl
 };

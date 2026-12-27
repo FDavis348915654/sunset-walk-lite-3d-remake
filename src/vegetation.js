@@ -6,7 +6,7 @@
 import * as THREE from "three";
 import {
   VEG, CG, CH, HALF, TAU, clamp, lerp, mix, groundH, pathX, getGenChunk, mulberry, PICKS, CREEK_HALF,
-  ATM, GLSL_CLOUD, GLSL_SHADE_VERT
+  ATM, GLSL_CLOUD, GLSL_SHADE_VERT, fenceModules
 } from "./world.js";
 import { terrainSurfH } from "./terrain.js";
 
@@ -17,15 +17,19 @@ function hexLin(hex) { _tc.set(hex); return [_tc.r, _tc.g, _tc.b]; }
 
 class GeoBuilder {
   constructor() { this.p = []; this.n = []; this.c = []; }
-  box(w, h, d, x, y, z, hex, rotZ = 0) {
+  box(w, h, d, x, y, z, hex, rotZ = 0, rotY = 0, rotX = 0) {
     const g = new THREE.BoxGeometry(w, h, d);
+    if (rotX) g.rotateX(rotX);          // 先绕自身 X（护栏横木顺坡度倾斜）
     if (rotZ) g.rotateZ(rotZ);
+    if (rotY) g.rotateY(rotY);          // 再绕 Y（护栏顺着路面走向）
     g.translate(x, y, z);
     // ★ BoxGeometry 是 24 顶点 + 36 索引：必须先展开成非索引三角形（36 个顶点）再逐个写入。
     //   之前直接遍历 attributes.position（只有 24 个顶点、忽略 index），每个盒体被拼成 8 个跨面的垃圾三角形，
     //   长椅 / 路牌 / 路灯看起来像「碎片拼的、里面朝外」——不是背面剔除反了，而是拓扑错了。
     const ng = g.index ? g.toNonIndexed() : g;
-    const p = ng.attributes.position.array, n = ng.attributes.normal.array, c = hexLin(hex);
+    // hex 可以是 0xRRGGBB，也可以是 [r,g,b]（0..255）——护栏木色要在两种木色之间随模块混色
+    const c = Array.isArray(hex) ? colLin(hex[0], hex[1], hex[2]) : hexLin(hex);
+    const p = ng.attributes.position.array, n = ng.attributes.normal.array;
     for (let i = 0; i < p.length; i += 3) { this.p.push(p[i], p[i + 1], p[i + 2]); this.n.push(n[i], n[i + 1], n[i + 2]); this.c.push(c[0], c[1], c[2]); }
     g.dispose(); if (ng !== g) ng.dispose(); return this;
   }
@@ -668,10 +672,154 @@ function jit(c, seed, amt) {
   return [c[0] * k, c[1] * k, c[2] * k];
 }
 
+/* ------------------------------ 植被配色：树龄 / 树况 / 换叶变化 ------------------------------
+   同一片林子不该是一个绿：小树嫩绿、壮年鲜绿、老树深绿；有的正在换叶（外圈先黄、内里还绿），
+   有的整棵金黄 / 橙红，有的半枯发褐；草、蕨、芦苇、灌木也各有青 / 嫩黄 / 枯黄的差别。
+   全部由对象自身的 seed（+ 树高/冠幅定树龄）确定性推出：分布、尺寸、数量都不变，只变颜色。 */
+const VP = {
+  young: [136, 178, 88], fresh: [112, 164, 84], mid: [88, 142, 82], deep: [56, 108, 74],
+  blue: [64, 116, 96], olive: [126, 148, 78],
+  gold: [228, 182, 72], amber: [212, 144, 58], copper: [192, 114, 66], russet: [178, 96, 62],
+  dry: [154, 136, 80], brown: [132, 100, 58], paleGold: [238, 200, 96]
+};
+const h01 = (seed, k) => { const v = Math.sin(seed * 127.1 + k * 311.7 + 1.37) * 43758.5453; return v - Math.floor(v); };
+/** 「林分」色相（0~1，低频起伏，约 300~500 单位一片）：同一片林子里的树大多一起偏绿 / 一起换叶 / 一起金黄，
+ *  而不是每棵树随机抽签——否则相邻两棵颜色反差很大、树冠一重叠就像同一棵树被塞了几种颜色。
+ *  个体仍保留 ~44% 的随机性：绿林里偶有一棵黄树，金林里也有几棵还绿的，接近现实。 */
+const standAt = (x, z) => 0.5 + 0.5 * (0.6 * Math.sin(x * 0.0057 + z * 0.0041 + 1.2) + 0.4 * Math.sin(z * 0.0093 - x * 0.0061 + 0.4));
+const mulc = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+const tintc = (c, r, g, b) => [c[0] * r, c[1] * g, c[2] * b];
+
+/** 阔叶树 4 个叶团（c1 顶主团 / c2 左 / c3 右 / c4 底团）：
+ *  ★ v2.5.2：一棵树 = 一个色系。树龄决定嫩绿→深绿；树况决定整棵是绿 / 正换叶（整棵泛黄）/ 金黄 / 红褐 / 枯黄。
+ *    4 个叶团只在「明暗」上略有差别（顶团受光稍亮偏暖、底团背光压暗），不再各自用不同的 turn 比例去混绿与黄——
+ *    那会让同一棵树上出现两三块明显不同的颜色（黄顶 + 绿左 + 暗绿底），像随便拼上去的。 */
+function broadleafColors(seed, h, r, stand) {
+  // 树龄：越高越粗越老（0 小树 → 1 老树），叠一点个体差
+  const age = clamp(((h - 240) / 130) * 0.55 + ((r - 54) / 30) * 0.45 + (h01(seed, 1) - 0.5) * 0.35, 0, 1);
+  // 树况：林分色相 56% + 个体 44%（同片林子一起换叶/金黄，个体仍偶有不同）
+  const p = clamp(stand * 0.56 + h01(seed, 2) * 0.44, 0, 1), hue = h01(seed, 3), p4 = h01(seed, 4), p5 = h01(seed, 5), p6 = h01(seed, 6);
+  let base = age < 0.5 ? mix(VP.young, VP.fresh, age / 0.5) : mix(VP.fresh, VP.deep, (age - 0.5) / 0.5);
+  base = mix(base, hue < 0.5 ? VP.olive : VP.blue, Math.abs(hue - 0.5) * 0.75);
+  // 树况：绿 50% / 正换叶 20% / 全金黄 10% / 红褐 7% / 枯黄 7% / 冷深绿 6%
+  let turn = 0, tcol = VP.gold, shrink = 1;
+  if (p >= 0.94) base = mix(base, VP.blue, 0.65);
+  else if (p >= 0.50 && p < 0.70) { turn = 0.58 + p4 * 0.38; tcol = mix(mix(VP.gold, VP.amber, p5), VP.brown, 0.10); }
+  else if (p >= 0.70 && p < 0.80) { turn = 1; tcol = mix(VP.gold, VP.amber, p5 * 0.75); }
+  else if (p >= 0.80 && p < 0.87) { turn = 1; tcol = mix(VP.copper, VP.russet, p5); }
+  else if (p >= 0.87 && p < 0.94) { turn = 0.88 + p5 * 0.10; tcol = mix(VP.dry, VP.brown, p5 * 0.55); shrink = 0.90; }
+  // 整棵树的冠色（同一色相），叶团只按受光/背光做同色系明暗与轻微冷暖
+  const crown = mix(base, tcol, turn);
+  const v = 0.94 + p6 * 0.12;
+  const top = tintc(mulc(crown, v), 1.07, 1.06, 0.97);            // 冠顶受光：略亮偏暖
+  const side = mulc(crown, 0.97 * v);
+  const side2 = mulc(crown, 1.02 * v);
+  const low = tintc(mulc(crown, 0.78 * v), 0.98, 1.00, 0.95);     // 底团背光：同色相压暗（不再混入深绿）
+  return {
+    c1: jit(top, seed, 0.05),
+    c2: jit(side, seed, 0.05),
+    c3: jit(side2, seed, 0.05),
+    c4: jit(low, seed, 0.05),
+    cLo2: jit(mulc(crown, 0.91 * v), seed, 0.05),                 // 低 LOD 两团：主色 + 略暗同色
+    shrink
+  };
+}
+
+/** 白桦：浅绿系为主，约 25% 正在转金、10% 整棵金黄、5% 偏深绿的老桦（整棵同色系，侧团只略暗） */
+function birchColors(seed, stand) {
+  const p = clamp(stand * 0.46 + h01(seed, 11) * 0.54, 0, 1), p2 = h01(seed, 12), p3 = h01(seed, 13);
+  let base = mix([152, 182, 106], [132, 170, 96], p2);
+  if (p > 0.90) base = mix(base, VP.mid, 0.45);
+  let turn = 0, tcol = VP.gold;
+  if (p >= 0.55 && p < 0.80) { turn = 0.58 + p3 * 0.36; tcol = mix(VP.gold, VP.amber, p2 * 0.5); }
+  else if (p >= 0.80 && p < 0.90) { turn = 1; tcol = mix(VP.gold, VP.paleGold, p3); }
+  const crown = mix(base, tcol, turn);
+  const v = 0.95 + p3 * 0.09;
+  return {
+    c1: jit(tintc(mulc(crown, v), 1.05, 1.04, 0.97), seed, 0.07),
+    c2: jit(mulc(crown, 0.92 * v), seed, 0.07),
+    c3: jit(mulc(crown, v), seed, 0.07)
+  };
+}
+
+/** 针叶：幼树偏亮绿 → 老树墨绿；混蓝绿云杉 / 橄榄冷杉；极少数枯黄、少数发黄 */
+function coniferColors(seed, h) {
+  const p = h01(seed, 21), p2 = h01(seed, 22);
+  const age = clamp((h - 240) / 130 + (p2 - 0.5) * 0.4, 0, 1);
+  let c = mix([88, 134, 94], [44, 86, 68], age);
+  c = mix(c, p2 < 0.5 ? [58, 100, 98] : [76, 104, 72], 0.35 + p2 * 0.25);
+  if (p > 0.955) c = mix([152, 132, 70], [116, 102, 62], p2);       // 枯黄（虫害/枯死）
+  else if (p > 0.90) c = mix(c, [140, 146, 80], 0.55);              // 发黄
+  return jit(c, seed, 0.12);
+}
+
+/** 灌木：亮/深绿之间变化，约 14% 带秋色（金/铜/干枯）；整丛一个色系，底团只压暗 */
+function bushColors(seed, stand) {
+  const p = clamp(stand * 0.40 + h01(seed, 31) * 0.60, 0, 1), p2 = h01(seed, 32), p3 = h01(seed, 33);
+  let base = mix([104, 152, 92], [74, 126, 80], p2);
+  base = mix(base, p3 < 0.5 ? VP.olive : VP.fresh, 0.35);
+  let turn = 0, tcol = VP.gold;
+  if (p > 0.86) { turn = 0.62 + p2 * 0.34; tcol = mix(VP.gold, VP.copper, p3 * 0.8); }
+  else if (p > 0.78) { turn = 0.55 + p3 * 0.30; tcol = VP.dry; }
+  const crown = mix(base, tcol, turn);
+  return {
+    c1: jit(mulc(crown, 1.03), seed, 0.10),
+    c2: jit(mulc(crown, 0.90), seed, 0.10),   // 底部/背光
+    c3: jit(mulc(crown, 0.99), seed, 0.08)
+  };
+}
+
+/** 树苗：嫩绿（偏黄的新叶色），两团同色系、仅顶部略亮 */
+function saplingColors(seed) {
+  const p = h01(seed, 41);
+  const base = mix([142, 186, 98], [120, 176, 94], p);
+  return { c1: jit(base, seed, 0.08), c2: jit(tintc(mulc(base, 1.06), 1.04, 1.03, 0.97), seed, 0.06) };
+}
+
+/** 草 / 蕨 / 芦苇的染色（乘在几何顶点色上）：鲜嫩黄绿 / 常绿 / 橄榄暗绿 / 发黄 / 枯草 / 冷深绿 */
+function grassTint(seed, dryChance, goldenChance) {
+  const p = h01(seed, 51), p2 = h01(seed, 52);
+  let t;
+  if (p < 0.36) t = [252, 252, 194];
+  else if (p < 0.64) t = [240, 246, 228];
+  else if (p < 0.82) t = [224, 230, 190];
+  else if (p < 0.82 + goldenChance) t = [255, 228, 160];
+  else if (p < 0.82 + goldenChance + dryChance) t = [255, 212, 140];
+  else t = [204, 228, 236];
+  const v = 0.94 + p2 * 0.12;
+  return [t[0] * v, t[1] * v, t[2] * v];
+}
+
+/** 临溪/陡坡一侧的木护栏：每块模块 = 起止木桩 + 上下两道横木（顺着路面走向与坡度），合并成 1 个顶点色网格。
+ *  模块由 world.js `fenceModules()` 给出（落差够大才设、避开长椅/路灯/路牌/小发现留缺口）。 */
+function buildFenceGeo(mods, ox, oz) {
+  const b = new GeoBuilder();
+  const off = HALF + 4.2;                      // 护栏中心线：路肩外 4.2（碰撞挡在 HALF+2.2，走不到栏杆里）
+  const putPost = (xw, zw, col, rnd) => {
+    const gy = groundH(xw, zw);
+    b.box(3.8, 40, 3.8, xw - ox, gy + 10, zw - oz, col, 0, 0.0);                   // 桩身（埋地 10，露出 30 ≈ 0.83m）
+    b.box(5.0, 2.4, 5.0, xw - ox, gy + 31.0, zw - oz, mix(col, [76, 58, 42], 0.35), 0, 0.0);  // 桩帽
+  };
+  for (const m of mods) {
+    const rnd = mulberry(((m.k * 2 + (m.side > 0 ? 1 : 0)) * 7919 + 17) >>> 0);
+    const postC = mix([134, 102, 70], [112, 86, 60], rnd());
+    const railC1 = mix([160, 124, 84], [134, 102, 70], rnd());
+    const railC2 = mix([150, 116, 78], [126, 96, 66], rnd());
+    const x0 = pathX(m.z0) + m.side * off, x1 = pathX(m.z1) + m.side * off;
+    const y0 = groundH(x0, m.z0), y1 = groundH(x1, m.z1);
+    putPost(x0, m.z0, postC, rnd);
+    if (!m.next) putPost(x1, m.z1, postC, rnd);   // 护栏收尾也补一根桩
+    const dx = x1 - x0, dz = m.z1 - m.z0, hl = Math.hypot(dx, dz);
+    const yaw = Math.atan2(dx, dz), pitch = -Math.atan2(y1 - y0, hl);
+    const mx = (x0 + x1) / 2 - ox, mz = (m.z0 + m.z1) / 2 - oz, my = (y0 + y1) / 2;
+    b.box(2.2, 4.8, hl + 2.4, mx, my + 22.4, mz, railC1, 0, yaw, pitch);   // 上横木
+    b.box(2.0, 4.2, hl + 2.4, mx, my + 11.2, mz, railC2, 0, yaw, pitch);   // 下横木
+  }
+  return b.build();
+}
+
 /* ------------------------------ 区块管理 ------------------------------ */
-const C_LEAF1 = [86, 136, 80], C_LEAF2 = [108, 158, 96], C_LEAF3 = [130, 178, 106];
 const C_TRUNK = [128, 98, 68];
-const C_BUSH1 = [84, 132, 82], C_BUSH2 = [102, 150, 92], C_BUSH3 = [122, 168, 106];
 const C_ROCK = [166, 162, 150];
 const C_FLOWER = [[246, 215, 107], [242, 169, 189], [233, 236, 247]];
 const C_STEM = [86, 138, 78];
@@ -704,6 +852,23 @@ export class Vegetation {
     const trunks = [], birches = [], canopies = [], conifers = [], bushes = [], tufts = [], blooms = [], stems = [], petals = [], centers = [], reeds = [], ferns = [], rocks = [], aos = [];
     const picks = [];
 
+    // 树冠投影（给草/蕨/花做“向阳 / 树荫”分布与色调）：收本区块及外圈一格的树
+    const shadeTrees = [];
+    for (let j = -1; j <= 2; j++) for (let i = -1; i <= 2; i++) {
+      for (const o of getGenChunk(cx * 2 + i, cz * 2 + j).objs) {
+        if (o.t === "tree") { const rr = o.r * 0.86; shadeTrees.push({ x: o.x, z: o.z, r2: rr * rr }); }
+      }
+    }
+    const inShade = (x, z) => {
+      for (let i = 0; i < shadeTrees.length; i++) {
+        const t = shadeTrees[i], dx = x - t.x, dz = z - t.z;
+        if (dx * dx + dz * dz < t.r2) return true;
+      }
+      return false;
+    };
+    // 树荫下的草更少、更暗更冷（向阳处保持鲜嫩/偏黄）
+    const shadeMix = (c, sh) => (sh ? [c[0] * 0.72, c[1] * 0.82, c[2] * 0.86] : c);
+
     for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
       const cell = getGenChunk(cx * 2 + i, cz * 2 + j);
       for (const o of cell.objs) {
@@ -716,22 +881,21 @@ export class Vegetation {
           case "tree": {
             const h = o.h, r = o.r;
             if (hi) aos.push({ x: lx, y: gy + 0.7, z: lz, sx: r * 1.7, sy: 1, sz: r * 1.7, c: [255, 255, 255] });
-            // 三种树形：白桦（细高、浅色树皮带横斑、黄绿疏冠）/ 针叶冷杉（叠层伞裙深绿）/ 阔叶（团簇圆冠，少量带秋色）
+            // 三种树形（分布/尺寸仍由 seed 决定，不改）：白桦（细高、浅干）/ 针叶冷杉 / 阔叶。
+            // 颜色改由「树龄 + 树况」各自决定（见 broadleafColors / birchColors / coniferColors）
             const species = seed < 0.15 ? 0 : seed > 0.72 ? 1 : 2;
             if (species === 1) {
               const w = clamp(r * 0.12, 2.4, 15), th = h * 0.58;
-              trunks.push({ x: lx, y: gy, z: lz, sx: w, sy: th, sz: w, ry: seed * 3, c: jit([104, 82, 62], seed, 0.14) });
+              trunks.push({ x: lx, y: gy, z: lz, sx: w, sy: th, sz: w, ry: seed * 3, c: jit(mix([98, 78, 60], [114, 92, 72], h01(seed, 7)), seed, 0.14) });
               const dk = 0.9 + seed * 0.16;
-              const cc = mix(jit([62, 104, 78], seed, 0.14), [94, 138, 100], seed * 0.35);
-              // 针叶整棵一个实例：5 层伞裙自带深浅叶色与受光面
-              conifers.push({ x: lx, y: gy, z: lz, sx: r * 0.74 * dk, sy: h, sz: r * 0.74 * dk, ry: seed * 6, c: cc });
+              // 针叶整棵一个实例：伞裙自带深浅叶色与受光面
+              conifers.push({ x: lx, y: gy, z: lz, sx: r * 0.74 * dk, sy: h, sz: r * 0.74 * dk, ry: seed * 6, c: coniferColors(seed, h) });
             } else if (species === 0) {
               const w = clamp(r * 0.060, 1.5, 5.2), th = h * 0.72;   // 白桦细高：树干比阔叶细一半
               birches.push({ x: lx, y: gy, z: lz, sx: w, sy: th, sz: w, ry: seed * 3, c: jit([255, 250, 238], seed, 0.08) });
               const dk = 0.88 + seed * 0.2, zj = (seed - 0.5) * r * 0.28;
-              const c1 = mix(jit([148, 176, 102], seed, 0.12), [160, 186, 110], seed * 0.30);
-              const c2 = mix(jit([166, 190, 114], seed, 0.10), [182, 200, 122], seed * 0.30);
-              const c3 = jit([192, 208, 130], seed, 0.08);
+              const bc = birchColors(seed, standAt(o.x, o.z));
+              const c1 = bc.c1, c2 = bc.c2, c3 = bc.c3;
               if (hi) canopies.push(
                 { x: lx, y: gy + h * 0.82, z: lz + zj * 0.30, sx: r * 0.55 * dk, sy: r * 0.70 * dk, sz: r * 0.52 * dk, ry: seed * 6, c: c1 },
                 { x: lx - r * 0.27, y: gy + h * 0.74, z: lz - r * 0.12 + zj * 0.5, sx: r * 0.39 * dk, sy: r * 0.47 * dk, sz: r * 0.37 * dk, ry: seed * 6, c: c2 },
@@ -745,35 +909,26 @@ export class Vegetation {
             } else {
               const w = clamp(r * 0.15, 3, 20), th = Math.max(h * 0.3, h * 0.66 - r * 0.45);
               const cy = h * 0.66, ry = r * 0.86;
-              trunks.push({ x: lx, y: gy, z: lz, sx: w * 0.62, sy: th, sz: w * 0.62, ry: seed * 3, c: jit(C_TRUNK, seed, 0.16) });
-              const dk = 0.9 + seed * 0.2, zj = (seed - 0.5) * r * 0.34;
-              // 少量阔叶带秋色（金黄化），在绿色里点几棵暖色
-              const au = seed > 0.90 ? (seed - 0.90) / 0.10 * 0.42 : 0;
-              const tone = (seed * 7.31) % 1;          // 每棵树基色：0 偏橄榄暖绿 → 1 偏深冷绿
-              const base = mix([132, 162, 86], [76, 130, 94], tone);
-              const tint = (c) => (au > 0 ? mix(c, [206, 170, 88], au) : c);
-              const c1 = tint(mix(jit(base, seed, 0.12), [120, 168, 100], 0.30));
-              const c2 = tint(mix(jit(base, seed, 0.12), [96, 146, 92], 0.45));
-              const c3 = tint(mix(jit(base, seed, 0.10), [158, 190, 116], 0.40));
-              const c4 = tint(mix(jit(base, seed, 0.12), [62, 110, 78], 0.60));
+              trunks.push({ x: lx, y: gy, z: lz, sx: w * 0.62, sy: th, sz: w * 0.62, ry: seed * 3, c: jit(mix(C_TRUNK, [114, 88, 66], h01(seed, 7)), seed, 0.16) });
+              const lc = broadleafColors(seed, h, r, standAt(o.x, o.z));
+              const dk = (0.9 + seed * 0.2) * lc.shrink, zj = (seed - 0.5) * r * 0.34;
               if (hi) canopies.push(
-                { x: lx - w * 0.2, y: gy + cy + ry * 0.18, z: lz + zj, sx: r * 0.70 * dk, sy: ry * 0.75 * dk, sz: r * 0.67 * dk, ry: seed * 6, c: c1 },
-                { x: lx - r * 0.40, y: gy + cy - ry * 0.20, z: lz - r * 0.24 + zj * 0.5, sx: r * 0.51 * dk, sy: ry * 0.50 * dk, sz: r * 0.53 * dk, ry: seed * 6, c: c2 },
-                { x: lx + r * 0.44, y: gy + cy - ry * 0.04, z: lz + r * 0.26 - zj * 0.4, sx: r * 0.49 * dk, sy: ry * 0.46 * dk, sz: r * 0.48 * dk, ry: seed * 6, c: c2 },
-                { x: lx - r * 0.10, y: gy + cy - ry * 0.54, z: lz + zj * 0.3, sx: r * 0.40 * dk, sy: ry * 0.33 * dk, sz: r * 0.38 * dk, ry: seed * 6, c: c4 }
+                { x: lx - w * 0.2, y: gy + cy + ry * 0.18, z: lz + zj, sx: r * 0.70 * dk, sy: ry * 0.75 * dk, sz: r * 0.67 * dk, ry: seed * 6, c: lc.c1 },
+                { x: lx - r * 0.40, y: gy + cy - ry * 0.20, z: lz - r * 0.24 + zj * 0.5, sx: r * 0.51 * dk, sy: ry * 0.50 * dk, sz: r * 0.53 * dk, ry: seed * 6, c: lc.c2 },
+                { x: lx + r * 0.44, y: gy + cy - ry * 0.04, z: lz + r * 0.26 - zj * 0.4, sx: r * 0.49 * dk, sy: ry * 0.46 * dk, sz: r * 0.48 * dk, ry: seed * 6, c: lc.c3 },
+                { x: lx - r * 0.10, y: gy + cy - ry * 0.54, z: lz + zj * 0.3, sx: r * 0.40 * dk, sy: ry * 0.33 * dk, sz: r * 0.38 * dk, ry: seed * 6, c: lc.c4 }
               );
               else canopies.push(
-                { x: lx - w * 0.2, y: gy + cy + ry * 0.14, z: lz + zj, sx: r * 0.78 * dk, sy: ry * 0.83 * dk, sz: r * 0.75 * dk, ry: seed * 6, c: c1 },
-                { x: lx + r * 0.36, y: gy + cy - ry * 0.24, z: lz - r * 0.22, sx: r * 0.56 * dk, sy: ry * 0.50 * dk, sz: r * 0.56 * dk, ry: seed * 6, c: c2 }
+                { x: lx - w * 0.2, y: gy + cy + ry * 0.14, z: lz + zj, sx: r * 0.78 * dk, sy: ry * 0.83 * dk, sz: r * 0.75 * dk, ry: seed * 6, c: lc.c1 },
+                { x: lx + r * 0.36, y: gy + cy - ry * 0.24, z: lz - r * 0.22, sx: r * 0.56 * dk, sy: ry * 0.50 * dk, sz: r * 0.56 * dk, ry: seed * 6, c: lc.cLo2 }
               );
             }
             break;
           }
           case "bush": {
             const r = 26 * o.s;
-            const c1 = mix(jit(C_BUSH2, seed, 0.16), [98, 148, 90], seed * 0.3);
-            const c2 = mix(jit(C_BUSH1, seed, 0.14), [82, 132, 82], seed * 0.3);
-            const c3 = mix(jit(C_BUSH3, seed, 0.12), [130, 174, 110], seed * 0.25);
+            const bc = bushColors(seed, standAt(o.x, o.z));
+            const c1 = bc.c1, c2 = bc.c2, c3 = bc.c3;
             if (hi) {
               aos.push({ x: lx, y: gy + 0.6, z: lz, sx: r * 2.0, sy: 1, sz: r * 2.0, c: [255, 255, 255] });
               bushes.push(
@@ -799,19 +954,25 @@ export class Vegetation {
           case "sapling": {
             const h = 54 * o.s;
             aos.push({ x: lx, y: gy + 0.55, z: lz, sx: 40 * o.s, sy: 1, sz: 40 * o.s, c: [255, 255, 255] });
-            trunks.push({ x: lx, y: gy, z: lz, sx: 1.35, sy: h * 0.7, sz: 1.35, ry: seed * 3, c: jit([128, 102, 72], seed, 0.15) });
+            trunks.push({ x: lx, y: gy, z: lz, sx: 1.35, sy: h * 0.7, sz: 1.35, ry: seed * 3, c: jit([122, 102, 74], seed, 0.15) });
+            const sc = saplingColors(seed);   // 树苗：嫩绿
             canopies.push(
-              { x: lx, y: gy + h * 0.94, z: lz, sx: 12 * o.s, sy: 14 * o.s, sz: 12 * o.s, ry: seed * 6, c: jit([96, 150, 88], seed, 0.14) },
-              { x: lx - 3.4, y: gy + h * 1.06, z: lz + 2.6, sx: 7.6 * o.s, sy: 8.4 * o.s, sz: 7.6 * o.s, ry: seed * 6, c: jit([120, 170, 104], seed, 0.1) }
+              { x: lx, y: gy + h * 0.94, z: lz, sx: 12 * o.s, sy: 14 * o.s, sz: 12 * o.s, ry: seed * 6, c: sc.c1 },
+              { x: lx - 3.4, y: gy + h * 1.06, z: lz + 2.6, sx: 7.6 * o.s, sy: 8.4 * o.s, sz: 7.6 * o.s, ry: seed * 6, c: sc.c2 }
             );
             break;
           }
           case "tuft": {
+            // 草喜欢阳光：树冠下只留约 1/3，且颜色更暗更冷
+            const sh = inShade(o.x, o.z);
+            if (sh && h01(seed, 61) > 0.36) break;
             const k = 0.7 + o.s * 0.8;
-            tufts.push({ x: lx, y: gy, z: lz, sx: 15, sy: 15 * k, sz: 15, ry: seed * TAU, c: jit([255, 255, 255], seed, 0.22) });
+            tufts.push({ x: lx, y: gy, z: lz, sx: 15, sy: 15 * k, sz: 15, ry: seed * TAU, c: jit(shadeMix(grassTint(seed, 0.10, 0.08), sh), seed, 0.14) });
             break;
           }
           case "flower": {
+            // 野花向阳：树荫下只留不到一半
+            if (inShade(o.x, o.z) && h01(seed, 63) < 0.55) break;
             const sh = 15 * o.s;
             const fcol = jit(C_FLOWER[o.c || 0], seed, 0.1);
             stems.push({ x: lx, y: gy, z: lz, sx: 1.15, sy: sh, sz: 1.15, ry: seed * 3, c: mix(C_STEM, [116, 156, 88], seed * 0.4) });
@@ -822,12 +983,15 @@ export class Vegetation {
           }
           case "reed": {
             const h = 46 * o.s;
-            reeds.push({ x: lx, y: gy, z: lz, sx: h * 0.82, sy: h, sz: h * 0.82, ry: seed * TAU, c: [255, 255, 255] });
+            reeds.push({ x: lx, y: gy, z: lz, sx: h * 0.82, sy: h, sz: h * 0.82, ry: seed * TAU, c: jit(grassTint(seed, 0.26, 0.24), seed, 0.10) });
             break;
           }
           case "fern": {
+            // 蕨喜阴湿：树荫下都留，向阳处只留约一半
+            const sh = inShade(o.x, o.z);
+            if (!sh && h01(seed, 62) < 0.45) break;
             const r = 15 * o.s;
-            ferns.push({ x: lx, y: gy, z: lz, sx: r, sy: r * 1.05, sz: r, ry: seed * TAU, c: [255, 255, 255] });
+            ferns.push({ x: lx, y: gy, z: lz, sx: r, sy: r * 1.05, sz: r, ry: seed * TAU, c: jit(shadeMix(grassTint(seed, 0.18, 0.16), sh), seed, 0.08) });
             break;
           }
           case "rock": {
@@ -883,46 +1047,62 @@ export class Vegetation {
       }
     }
 
-    // 路肩草边：紧贴路沿两侧的矮草丛（只在近处高细节区块生成），把土路与草地的硬交界揉软。
-    // 密度沿路用低频起伏调制成“一丛一丛、时疏时密”，不排成整齐的一行。
+    // 路肩草边：贴着路沿两侧的矮草丛（只在近处高细节区块生成），把土路与草地的硬边揉软。
+    // v2.5.0：密度大减（约原来的 1/5）——沿路低频“一丛一丛、中间留裸土”，树荫下再稀一档（草要向阳）。
     if (hi) {
       const rr = mulberry(((cx * 7349 + cz * 9151) >>> 0) + 419);
       const ph = cx * 1.7 + cz * 0.9;
-      for (let zw = oz + 3; zw < oz + VEG; zw += 8) {
+      for (let zw = oz + 3; zw < oz + VEG; zw += 12.5) {
         for (let sd = -1; sd <= 1; sd += 2) {
-          const clump = 0.5 + 0.5 * Math.sin(zw * 0.043 + sd * 2.3 + ph);
-          const keep = rr() < 0.16 + 0.78 * clump * clump, t = rr(), t2 = rr(), t3 = rr(), t4 = rr(), t5 = rr();
+          const clump = 0.5 + 0.5 * Math.sin(zw * 0.052 + sd * 2.3 + ph);
+          const sh = inShade(pathX(zw) + sd * (HALF + 5), zw);
+          const keep = rr() < (0.04 + 0.42 * clump * clump * clump) * (sh ? 0.30 : 1), t = rr(), t2 = rr(), t3 = rr(), t4 = rr(), t5 = rr();
           if (!keep) continue;
-          const zz = zw + (t5 - 0.5) * 7;
-          const xw = pathX(zz) + sd * (HALF + 0.6 + t * t * 15);
+          const zz = zw + (t5 - 0.5) * 8;
+          const xw = pathX(zz) + sd * (HALF + 1.0 + t * t * 15);
           const gy = terrainSurfH(xw, zz);
           const k = 0.45 + t2 * 0.8;    // 比通用草簇矮一些、高低错落
           tufts.push({
             x: xw - ox, y: gy, z: zz - oz, sx: 10 + t3 * 7, sy: 14 * k, sz: 10 + t3 * 7,
-            ry: t4 * TAU, c: jit([236, 244, 224], t3, 0.18)
+            ry: t4 * TAU, c: jit(shadeMix(mix([238, 246, 226], grassTint(t4, 0.06, 0.05), 0.7), sh), t3, 0.14)
           });
         }
       }
     }
 
+    // 临溪/陡坡一侧的木护栏（不在 LOD 里跳过：远近都要看得见），缺口避开长椅/路灯/路牌/小发现
+    {
+      const fmods = fenceModules(oz, oz + VEG);
+      if (fmods.length) {
+        const fm = new THREE.Mesh(buildFenceGeo(fmods, ox, oz), K.matProp);
+        fm.castShadow = true; fm.receiveShadow = true;
+        grp.add(fm);
+      }
+    }
+
     // 合批：每类植被一个 InstancedMesh
+    //   onlyMain=true → 放到 layer 3（只给主相机看）：草/花/蕨/根部 AO 这些小东西不进水面倒影的
+    //   立方体拍摄，省下每帧拍倒影时的 draw call 与实例顶点（它们也都不投射/接收阴影，移层无副作用）
     let inst = 0;
-    const add = (geo, mat, list, cast) => { const m = makeInstanced(geo, mat, list, cast, false); if (m) { grp.add(m); inst += list.length; } };
-    if (hi) add(K.geoAO, K.matAO, aos, false, false);
+    const add = (geo, mat, list, cast, onlyMain) => {
+      const m = makeInstanced(geo, mat, list, cast, false);
+      if (m) { if (onlyMain) m.layers.set(3); grp.add(m); inst += list.length; }
+    };
+    if (hi) add(K.geoAO, K.matAO, aos, false, true);
     add(G.geoTrunk, K.matBark, trunks, true);
     add(G.geoTrunk, K.matBirch, birches, true);
     add(G.geoCanopy, K.matCanopy, canopies, true);
     add(G.geoConifer, K.matCanopy, conifers, true);
     add(G.geoBush, K.matCanopy, bushes, true);
     if (hi) {
-      add(K.geoTuft, K.matGrass, tufts, false);
-      add(K.geoStem, K.matStem, stems, false);
-      add(K.geoPetal, K.matPetal, petals, false);
-      add(K.geoCenter, K.matCenter, centers, false);
-      add(K.geoBloom, K.matBloom, blooms, false);
+      add(K.geoTuft, K.matGrass, tufts, false, true);
+      add(K.geoStem, K.matStem, stems, false, true);
+      add(K.geoPetal, K.matPetal, petals, false, true);
+      add(K.geoCenter, K.matCenter, centers, false, true);
+      add(K.geoBloom, K.matBloom, blooms, false, true);
     }
     add(K.geoReed, K.matReed, reeds, true);
-    if (hi) add(K.geoFern, K.matFern, ferns, false);
+    if (hi) add(K.geoFern, K.matFern, ferns, false, true);
     add(G.geoRock, K.matRock, rocks, hi);
 
     this.group.add(grp);
