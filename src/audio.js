@@ -27,7 +27,37 @@ export function createAudio() {
       const f = AC.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 280;
       A.windG = AC.createGain(); A.windG.gain.value = 0.018;
       s.connect(f); f.connect(A.windG); A.windG.connect(A.master); s.start();
-    } catch (e) { A.ctx = null; }
+      /* 声景层（v2.10.0）：沿路「跟着位置走」的环境声——溪水潺潺 / 湖浪拍岸。
+         都是环回噪声 + 滤波（溪：带通 ~760Hz 中高频水声；湖：低通 ~420Hz 缓慢起伏的浪），
+         每个声层 = 基础增益（updateScene 里按与水面的距离平滑推进）+ 缓慢 LFO 调制（由单独的 modG 控制幅度，
+         离得远 / 无水时基础与幅度一起趋 0 → 完全静音，不会漏出底噪）。 */
+      const mkBed = (type, freq, q, lfoHz) => {
+        const src = AC.createBufferSource(); src.buffer = b; src.loop = true;
+        const flt = AC.createBiquadFilter(); flt.type = type; flt.frequency.value = freq; flt.Q.value = q;
+        const g = AC.createGain(); g.gain.value = 0;
+        const lfo = AC.createOscillator(); lfo.frequency.value = lfoHz;
+        const modG = AC.createGain(); modG.gain.value = 0;
+        lfo.connect(modG); modG.connect(g.gain);
+        src.connect(flt); flt.connect(g); g.connect(A.master);
+        src.start(); lfo.start();
+        return { g, modG };
+      };
+      A.creekBed = mkBed("bandpass", 760, 0.6, 0.33);
+      A.lakeBed = mkBed("lowpass", 420, 0.45, 0.14);
+    } catch (e) { A.ctx = null; A.creekBed = A.lakeBed = null; }
+  };
+  /* 声景随位置更新（main.js 每帧算好 env：creek/lake 0..1 贴近水面的强度，forest/meadow 0..1 林相权重）。
+     增益用 setTargetAtTime 平滑（~0.35s 常数）→ 走近溪边水声渐渐起来、离开又慢慢退远。 */
+  A.updateScene = function (env) {
+    if (env) A.env = env;
+    if (!A.ctx || !A.creekBed) return;
+    try {
+      const now = A.ctx.currentTime, e = A.env || {};
+      A.creekBed.g.gain.setTargetAtTime((e.creek || 0) * 0.070, now, 0.35);
+      A.creekBed.modG.gain.setTargetAtTime((e.creek || 0) * 0.020, now, 0.35);
+      A.lakeBed.g.gain.setTargetAtTime((e.lake || 0) * 0.095, now, 0.5);
+      A.lakeBed.modG.gain.setTargetAtTime((e.lake || 0) * 0.034, now, 0.5);
+    } catch (e) {}
   };
   A.resume = function () { if (A.ctx && A.ctx.state === "suspended") A.ctx.resume(); };
   A.setMuted = function (m, instant) {
@@ -94,13 +124,29 @@ export function createAudio() {
     A.musicStep++;
   };
 
-  A.ambient = function (anim, sky) {
+  A.lastEvt = { bird: 0, frog: 0, owl: 0 };
+  A.ambient = function (anim, sky, env) {
     if (!A.ctx) return;
-    try { A.windG.gain.value = 0.016 + sky.night * 0.008; } catch (e) {}
+    const e = env || A.env || {};
+    try { A.windG.gain.value = 0.016 + sky.night * 0.008; } catch (err) {}
     if (anim - A.lastCricket > 0.55) {
       A.lastCricket = anim;
       if (sky.night > 0.6) { if (!A.muted) tone(4200 + Math.random() * 300, 0.035, "sine", 0.009); }
-      else if (Math.random() < 0.25) A.sfxChirp();
+      else if (Math.random() < 0.25 + 0.20 * (e.forest || 0)) A.sfxChirp();
+    }
+    // 白天：林间 / 草甸的短句鸟鸣（2~4 个音，音高与节奏随机；林越密、草甸越开阔越常听到）
+    if (sky.night < 0.45 && anim - A.lastEvt.bird > 1.4) {
+      A.lastEvt.bird = anim + Math.random() * 1.2;
+      const p = 0.20 + 0.50 * (e.forest || 0) + 0.24 * (e.meadow || 0);
+      if (Math.random() < p) A.sfxBirds(Math.random());
+    }
+    // 夜里：水边蛙鸣（靠近溪/湖时）与林间猫头鹰（针叶/秋色林深处）
+    if (sky.night > 0.55) {
+      if (anim - A.lastEvt.frog > 2.2) {
+        A.lastEvt.frog = anim + Math.random() * 1.6;
+        if (Math.random() < (e.creek || 0) * 0.75 + (e.lake || 0) * 0.65) A.sfxFrog();
+      }
+      if (anim - A.lastEvt.owl > 5 && Math.random() < 0.16 * (e.forest || 0)) { A.lastEvt.owl = anim; A.sfxOwl(); }
     }
   };
 
@@ -109,6 +155,24 @@ export function createAudio() {
   A.sfxPick = function () { tone(680, 0.16, "triangle", 0.09); tone(920, 0.2, "triangle", 0.08, 0, 0.09); tone(1360, 0.28, "sine", 0.045, 0, 0.18); };
   A.sfxRest = function () { tone(392, 0.5, "sine", 0.05); tone(587, 0.6, "sine", 0.035, 0, 0.2); };
   A.sfxChirp = function () { tone(1500, 0.09, "sine", 0.03, 2300); tone(1900, 0.08, "sine", 0.024, 1500, 0.12); };
+  A.sfxBirds = function (v) {
+    const base = 2100 + v * 1600, n = 2 + Math.floor(v * 3);
+    let at = 0;
+    for (let i = 0; i < n; i++) {
+      const f = base * (0.86 + (i % 2 ? 0.24 : 0) + (v - 0.5) * 0.2), d = 0.055 + (i % 2) * 0.035;
+      tone(f, d, "sine", 0.022, f * (i % 2 ? 0.82 : 1.14), at);
+      at += 0.08 + (i % 2) * 0.035;
+    }
+  };
+  A.sfxFrog = function () {
+    for (let i = 0; i < 3; i++) tone(168 + i * 9, 0.07, "triangle", 0.020, 130, i * 0.105);
+    tone(210, 0.12, "triangle", 0.011, 150, 0.035);
+  };
+  A.sfxOwl = function () {
+    tone(392, 0.26, "sine", 0.030, 352, 0);
+    tone(372, 0.34, "sine", 0.026, 330, 0.42);
+    tone(364, 0.22, "sine", 0.016, 344, 0.86);
+  };
   A.sfxShutter = function () { noise(0.05, 0.09, 2600); tone(1200, 0.05, "square", 0.025, 0, 0.06); };
   return A;
 }

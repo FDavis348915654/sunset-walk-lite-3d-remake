@@ -17,7 +17,7 @@ const BOOT = { t0: performance.now(), marks: [], firstFrame: 0, frames: 0 };
 const mark = (n) => { BOOT.marks.push([n, +(performance.now() - BOOT.t0).toFixed(1)]); };
 mark("module");
 const $ = (id) => document.getElementById(id);
-const VER = "v2.8.2";
+const VER = "v2.13.0";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -127,6 +127,8 @@ let autoWalk = false, autoSign = 1, edgeWarnT = 0, fenceWarnT = 0, autoDirX = 0,
 let topView = settings.topView;
 let anim = 0, activeCam = camera, curSky = W.skyAt(clock), snapReq = false;
 let muted = settings.muted;
+const DEBUG_SPEEDS = [1, 4, 10, 24];   // 调试加速档位（v2.9.0；手机端右上「加速」按钮 / 电脑按 X）
+let debugSpeed = 1;
 let sitAuto = false, tapTarget = null;
 const evFlags = { sunset: false, night: false };
 const topPan = { x: 0, z: 0 };
@@ -144,8 +146,13 @@ function syncSettingsUI() {
 }
 function drawAutoBtn() { $("autoBtn").innerHTML = (autoWalk ? "停下" : "自动走") + "<small>" + (TOUCH ? "" : "F") + "</small>"; $("autoBtn").classList.toggle("on", autoWalk); }
 function drawViewBtn() { $("viewBtn").innerHTML = "视角<small>" + (topView ? "俯视" : "第一人称") + "</small>"; $("viewBtn").classList.toggle("on", topView); }
+function drawSpeedBtn() {
+  const b = $("speedBtn"); if (!b) return;
+  $("speedMul").textContent = "×" + debugSpeed;
+  b.classList.toggle("on", debugSpeed > 1);
+}
 $("ver").textContent = VER; $("veilVer").textContent = VER;
-syncSettingsUI(); drawAutoBtn(); drawViewBtn();
+syncSettingsUI(); drawAutoBtn(); drawViewBtn(); drawSpeedBtn();
 if (muted) audio.setMuted(true);
 
 /* ------------------------------ 输入 ------------------------------ */
@@ -159,6 +166,7 @@ addEventListener("keydown", (e) => {
   if (k === "v") toggleView();
   if (k === "p") snap();
   if (k === "m") toggleSound();
+  if (k === "x") cycleDebugSpeed();
   if (k === "g") toggleEmotePanel();
   if (k === "escape") { $("panel").classList.remove("show"); toggleEmotePanel(false); }
 });
@@ -248,7 +256,7 @@ function beginGame(opts) {
     if (opts.yaw !== undefined && opts.yaw !== null) cam.yaw = opts.yaw;
     if (opts.pitch !== undefined) cam.pitch = opts.pitch;
   }
-  camGroundY = W.groundH(cam.x, cam.z); bobPhase = 0; bobY = 0; eyeH = 62; eyeTarget = 62;
+  camGroundY = W.surfaceH(cam.x, cam.z); bobPhase = 0; bobY = 0; eyeH = 62; eyeTarget = 62;
   $("veil").classList.add("hide"); say("路在脚下，太阳在前面。", 5);
   setTimeout(() => { $("veil").style.display = "none"; }, 900);
 }
@@ -278,6 +286,7 @@ function toggleAuto() {
   else say("停下来了，自己走。", 3);
 }
 $("autoBtn").addEventListener("click", (e) => { e.preventDefault(); toggleAuto(); });
+$("speedBtn").addEventListener("click", (e) => { e.preventDefault(); cycleDebugSpeed(); });
 function stopAuto() { if (autoWalk) { autoWalk = false; drawAutoBtn(); } }
 function toggleView() {
   if (!started) return;
@@ -288,6 +297,21 @@ $("viewBtn").addEventListener("click", (e) => { e.preventDefault(); toggleView()
 function toggleSound() {
   audio.init(); audio.resume();
   muted = !muted; audio.setMuted(muted); syncSettingsUI(); saveSettings();
+}
+/* 调试加速（v2.9.0）：按 X 在 ×1 / ×4 / ×10 / ×24 间循环——用来快速走远，检查沿途水文/生物群落的连续变化。
+   只放大移动速度（sp），地形/植被流式、护栏碰撞、小发现拾取、动物等逻辑不变。 */
+function cycleDebugSpeed() {
+  if (!started) return;
+  const i = DEBUG_SPEEDS.indexOf(debugSpeed);
+  debugSpeed = DEBUG_SPEEDS[(i + 1) % DEBUG_SPEEDS.length];
+  drawSpeedBtn();
+  toast("调试加速 <b>×" + debugSpeed + "</b>（再点「加速」或按 X 切换）");
+}
+function setDebugSpeed(m) {
+  debugSpeed = clamp(+m || 1, 0.25, 40);
+  drawSpeedBtn();
+  toast("调试加速 <b>×" + debugSpeed + "</b>");
+  return debugSpeed;
 }
 $("bSound").addEventListener("click", toggleSound);
 $("bHelp").addEventListener("click", () => showPanel());
@@ -302,6 +326,7 @@ function showPanel() {
     "<p>· 路上藏着 " + W.PICKS.length + " 种小东西，走近会自动捡起来；按 <b>P</b> 可以存一张照片。</p>" +
     "<p>· 右下<b>自动走</b>（或按 <b>F</b>）：沿路朝你当前面朝的方向走——面朝哪头就往哪头走（朝向日落或转身朝来路都行）；走的时候可以自由拖动/左右推摇杆看风景，松手一会儿视线会回到路上，只有推前后或再按一次才停下。</p>" +
     "<p>· 右下<b>视角</b>（或按 <b>V</b>）：在第一人称和俯视角之间切换——同一片三维世界，只是换了个机位。</p>" +
+    "<p>· <b>调试加速</b>（电脑按 <b>X</b>，手机点右上角「<b>加速</b>」按钮）：×1 / ×4 / ×10 / ×24 循环，方便快速走远看沿途地貌、水系与林相的变化。</p>" +
     "<p>· 俯视角下：直接<b>点地面</b>，人就会走到那里；也可以用 <b>WASD / 方向键 / 摇杆</b>按屏幕上下左右走（斜向也行）；拖着画面平移看周围，松手会回到你身上。</p>" +
     "<p>· 把链接发给朋友，大家会出现在同一个世界里，头顶有名字、左上角显示在线人数。</p>" +
     "<h2 style='margin-top:14px'>小发现 " + n + " / " + W.PICKS.length + "</h2><div class='grid' style='margin-top:8px'>";
@@ -434,7 +459,7 @@ function update(dt) {
   if (!evFlags.sunset && clock > 0.60 && clock < 0.80) { evFlags.sunset = true; say("太阳快挨到山脊了，影子被拉得很长。", 5.5); }
   if (!evFlags.night && clock > 0.79) { evFlags.night = true; say("天黑了，路灯一盏盏亮起来。", 5.5); }
   if (evFlags.night && clock < 0.24) { evFlags.night = false; evFlags.sunset = false; say("天又亮了。回头看，已经走了很远。", 5); }
-  curSky = W.skyAt(clock);
+  curSky = W.skyAt(clock);   // v2.12.1：去掉了「进入 XX」地貌飘字（玩家自己感受地貌变化）
 
   // 输入
   let mv = 0, strafe = 0, ivx = 0, ivz = 0;
@@ -487,7 +512,7 @@ function update(dt) {
       mv = 1;
     }
   }
-  const sp = keys["shift"] ? 44 : 76;
+  const sp = (keys["shift"] ? 44 : 76) * debugSpeed;
   let vx = 0, vz = 0, spd = 0;
   if (topView) {
     const il = Math.hypot(ivx, ivz);
@@ -550,6 +575,15 @@ function update(dt) {
         }
       }
     }
+    // 木桥两侧护栏（v2.13.1）：桥面上把 |off| = 60 当墙，防止从桥侧掉进冲沟（与临崖木护栏同一套「跨线才挡」规则）
+    for (const b of W.BRIDGES) {
+      if (Math.abs(nz - b.z) > b.half + 4) continue;
+      const oldO = cam.x - W.pathX(cam.z), newO = hx - pz;
+      for (const side of [-1, 1]) {
+        const wall = side * 60, a = oldO - wall, c2 = newO - wall;
+        if (Math.abs(c2) < 30 && (a * c2 < 0 || (a === 0 && c2 !== 0))) { hx = pz + wall + (a > 0 ? 0.6 : -0.6); hitFence = true; }
+      }
+    }
     const off2 = hx - pz;
     if (Math.abs(off2) > W.BOUND) { hx = pz + Math.sign(off2) * W.BOUND; hitWall = true; }
     const dx = hx - cam.x, dz = nz - cam.z, moved = Math.hypot(dx, dz);
@@ -557,7 +591,7 @@ function update(dt) {
     if (hitWall && anim - edgeWarnT > 8) { edgeWarnT = anim; say("已经到世界边缘了，再往外走会被空气墙挡住。", 3.5); }
     if (hitFence) {
       tapTarget = null;
-      if (anim - fenceWarnT > 6) { fenceWarnT = anim; say("护栏挡着——这边坡下是溪谷，走不过去。", 3.2); }
+      if (anim - fenceWarnT > 6) { fenceWarnT = anim; say("护栏挡着——这边坡太陡，走不过去。", 3.2); }
     }
     if (moved > 1e-3) {
       distTotal += moved / W.SCALE; steps += moved / (0.78 * W.SCALE);
@@ -569,7 +603,7 @@ function update(dt) {
   walkAmt += ((moving ? spd : 0) - walkAmt) * Math.min(1, dt * 7);
   cs = Math.cos(cam.yaw); sn = Math.sin(cam.yaw);
   if (sitState !== "down" && sitState !== "up") eyeH = lerp(eyeH, eyeTarget, Math.min(1, dt * 4));
-  camGroundY = W.groundH(cam.x, cam.z);
+  camGroundY = W.surfaceH(cam.x, cam.z);   // v2.10.0：地面或栈桥桥面（取高者）
   bobY = lerp(bobY, moving ? Math.sin(bobPhase) * 1.3 : 0, Math.min(1, dt * 8));
   if (sitting && sitState === "sit" && sitAuto && drag.id === null && sitBench && !topView) {
     let d = sitBench.a - cam.yaw; while (d > Math.PI) d -= TAU; while (d < -Math.PI) d += TAU;
@@ -604,8 +638,19 @@ function update(dt) {
     $("act").innerHTML = (sitting ? "起身" : "坐一会儿") + "<small>互动</small>";
   } else { hintEl.classList.remove("show"); $("act").innerHTML = "坐一会儿<small>互动</small>"; }
 
-  // 声音
-  audio.ambient(anim, curSky);
+  // 声音（v2.10.0：声景随位置走——溪水/湖浪/林间鸟鸣/夜间蛙鸣与猫头鹰）
+  {
+    const zc = cam.z, xc = cam.x;
+    const envS = { creek: 0, lake: 0, forest: 0, meadow: 0 };
+    const cn = W.creekNear(zc);
+    if (cn > 0.02) envS.creek = cn * W.clamp(1 - (Math.abs(xc - W.creekX(zc)) - W.CREEK_HALF * cn) / 300, 0, 1);
+    const rn = W.riverNear(zc);
+    if (rn > 0.02) envS.lake = rn * W.clamp(1 - (Math.abs(xc - W.riverX(zc)) - W.riverHalf(zc) * rn) / 420, 0, 1);
+    envS.forest = Math.max(W.biomeConifer(zc), W.biomeAutumn(zc) * 0.85);
+    envS.meadow = W.biomeMeadow(zc);
+    audio.updateScene(envS);
+    audio.ambient(anim, curSky, envS);
+  }
   audio.musicUpdate(dt, curSky);
 
   // 联机
@@ -700,17 +745,25 @@ function render(dt) {
   /* 水面环境倒影：每帧最多拍 1 个立方体面（移动/天色/超时才拍）；第一轮拍完后水面改用实拍倒影。
      拍摄点放在离玩家最近那片水的靠岸水面处（略高于水面）：对岸树线与天空按正确高度映进湖里。 */
   {
-    const zc = cam.z, rx = W.riverX(zc), rw = W.riverHalf(zc), cx = W.creekX(zc);
-    const dR = Math.abs(cam.x - rx) - rw, dC = Math.abs(cam.x - cx) - W.CREEK_HALF;
+    const zc = cam.z, rx = W.riverX(zc), cx = W.creekX(zc);
+    const wRn = W.riverNear(zc), wCn = W.creekNear(zc);
+    const rw = W.riverHalf(zc) * wRn, cw = W.CREEK_HALF * wCn;   // 实际水面半宽（随水文段收窄）
+    const dR = Math.abs(cam.x - rx) - rw, dC = Math.abs(cam.x - cx) - cw;
+    // v2.9.0：只从「当前路段存在的水体」里挑拍摄点（溪谷段拍溪、河岸段拍河；陆地段随便取一个当环境近似）
+    const useRiver = (wRn > 0.08 && wCn > 0.08) ? dR <= dC : wRn > wCn;
     let ex, ey;
-    if (dR <= dC) {
+    if (wRn < 0.05 && wCn < 0.05) {
+      // 陆地段：附近没有水，倒影相机就放在人物上方当「天空/远山环境」用（反正水面不可见），
+      // 避免把拍摄点留在已干涸的溪谷地下方拍到泥土色。
+      ex = cam.x; ey = W.groundH(cam.x, cam.z) + 70;
+    } else if (useRiver) {
       // 河道中心附近、水面之上 8~20（宽湖 8、窄河 20）：★ 拍得太低（水面+3）时人站在窄河的“槽”里，
       // 两侧河岸比镜头还高，会把地平线方向的树线与晚霞全挡住 → 倒影只剩河岸土坡的灰色；
       // 抬高到 20 后树线与天空能正常进入倒影，又不至于像眼睛高度那样把树影压扁。
-      ex = rx + (cam.x >= rx ? 1 : -1) * Math.min(Math.max(0, rw - 6), rw * 0.35);
+      ex = rx + (cam.x >= rx ? 1 : -1) * Math.max(0.2, Math.min(Math.max(0, rw - 6), rw * 0.35));
       ey = W.riverSurf(zc) + (rw > 70 ? 8 : 20);
     } else {
-      ex = cx + (cam.x >= cx ? 1 : -1) * Math.min(Math.max(0, W.CREEK_HALF - 4), W.CREEK_HALF * 0.35);
+      ex = cx + (cam.x >= cx ? 1 : -1) * Math.max(0.2, Math.min(Math.max(0, cw - 4), cw * 0.35));
       ey = W.creekSurf(zc) + 12;
     }
     envRefl.step(ex, zc, ey, clock, anim, dt);
@@ -758,7 +811,7 @@ function loop(now) {
 addEventListener("pagehide", () => { if (started) save(); });
 resize();
 // 初始化相机位置（未开始时也把世界摆好，出发时无缝衔接）
-cam.z = 40; cam.x = W.pathX(40); cam.yaw = Math.atan2(W.pathX(180) - W.pathX(40), 140); camGroundY = W.groundH(cam.x, cam.z);
+cam.z = 40; cam.x = W.pathX(40); cam.yaw = Math.atan2(W.pathX(180) - W.pathX(40), 140); camGroundY = W.surfaceH(cam.x, cam.z);   // v2.10.0：地面或栈桥桥面（取高者）
 
 /* 启动流程（v2.4.2 加载提速）：
    ① 先把初始视野的地形段 / 植被区块搭好（几十~百来毫秒，反正首帧也要）
@@ -816,24 +869,28 @@ window.__walk = {
       seats: nearBench ? occupiedSeatSlots(nearBench) : null,
       peers: net.peers.size, netOk: net.ok, peerViews: peers.views.size,
       topPan: { x: +topPan.x.toFixed(1), z: +topPan.z.toFixed(1) },
-      chunks: veg.stats.chunks, fpsHint: 0
+      chunks: veg.stats.chunks, fpsHint: 0,
+      speed: debugSpeed, biome: W.biomeNameAt(cam.z).name
     };
   },
   start(opts = {}) {
     if (!ready) { pendingStart = true; pendingOpts = opts || {}; return; }
     $("bStart").click();
     if (opts.clock !== undefined) clock = opts.clock;
-    if (opts.z !== undefined) { cam.z = opts.z; cam.x = W.pathX(opts.z) + (opts.x || 0); camGroundY = W.groundH(cam.x, cam.z); }
+    if (opts.z !== undefined) { cam.z = opts.z; cam.x = W.pathX(opts.z) + (opts.x || 0); camGroundY = W.surfaceH(cam.x, cam.z); }
     if (opts.yaw !== undefined && opts.yaw !== null) cam.yaw = opts.yaw;
     if (opts.pitch !== undefined) cam.pitch = opts.pitch;
   },
   setClock(t) { clock = t; },
+  setSpeed(m) { return setDebugSpeed(m); },
+  cycleSpeed() { cycleDebugSpeed(); return debugSpeed; },
+  biome(z) { return W.biomeNameAt(z === undefined ? cam.z : z); },
   setPaused(v) { paused = !!v; syncSettingsUI(); },
   tp(x, z, yaw) {
     if (x !== undefined && x !== null) cam.x = x;
     if (z !== undefined && z !== null) cam.z = z;
     if (yaw !== undefined && yaw !== null) cam.yaw = yaw;
-    camGroundY = W.groundH(cam.x, cam.z);
+    camGroundY = W.surfaceH(cam.x, cam.z);   // v2.10.0：地面或栈桥桥面（取高者）
   },
   look(yaw, pitch) { if (yaw !== undefined) cam.yaw = yaw; if (pitch !== undefined) cam.pitch = pitch; },
   setTop(v) { topView = !!v; topPan.x = 0; topPan.z = 0; drawViewBtn(); },

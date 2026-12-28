@@ -29,6 +29,15 @@
     display:flex;align-items:center;justify-content:center;transition:transform .12s,background .2s}
   .tbtn:active{transform:scale(.9)}
   .tbtn.on{background:rgba(255,222,170,.95)}
+  /* 手机端调试加速按钮（v2.9.1）：只在触屏设备显示，位于右上工具栏下方；点击循环 ×1/×4/×10/×24 */
+  #speedBtn{top:calc(64px + env(safe-area-inset-top));right:calc(12px + env(safe-area-inset-right));
+    height:34px;padding:0 12px;border-radius:12px;font-size:12px;font-weight:600;color:#4a3524;
+    display:none;align-items:center;gap:5px;pointer-events:auto;transition:transform .12s,background .2s;
+    box-shadow:0 4px 14px rgba(90,55,30,.16)}
+  body.touch #speedBtn{display:flex}
+  #speedBtn:active{transform:scale(.92)}
+  #speedBtn.on{background:rgba(255,222,170,.95)}
+  #speedBtn small{font-size:10px;font-weight:700;color:#b06a2e}
 
   #caption{left:50%;transform:translateX(-50%);bottom:calc(28px + env(safe-area-inset-bottom));
     max-width:min(82vw,560px);padding:10px 20px;border-radius:22px;font-size:14px;letter-spacing:.4px;
@@ -190,7 +199,7 @@
 </head>
 <body>
 <canvas id="scene"></canvas>
-<div id="ver">v2.8.2</div>
+<div id="ver">v2.13.0</div>
 
 <div class="ui glass" id="hud">
   <div><b id="sDist">0 m</b><span>里程</span></div>
@@ -208,6 +217,7 @@
   <button class="tbtn glass" id="bSound" title="声音 / 音乐（M）">♪</button>
   <button class="tbtn glass" id="bHelp" title="怎么玩">?</button>
 </div>
+<button class="ui glass" id="speedBtn" title="调试加速：×1 / ×4 / ×10 / ×24">加速<small id="speedMul">×1</small></button>
 
 <div class="ui" id="caption"></div>
 <div class="ui" id="hint"><em>E</em><span id="hintText">坐一会儿</span></div>
@@ -233,7 +243,7 @@
   <div class="card">
     <h1>走到日落</h1>
     <div class="sub">SUNSET WALK · THREE.JS REMAKE · 第一人称散步</div>
-    <div class="egg" style="margin:-10px 0 12px;letter-spacing:.5px">Three.js 重制版 <span id="veilVer">v2.8.2</span></div>
+    <div class="egg" style="margin:-10px 0 12px;letter-spacing:.5px">Three.js 重制版 <span id="veilVer">v2.13.0</span></div>
     <p>一条林间小路，一直通到太阳落下去的地方。</p>
     <p>没有任务，没有终点，天会自己慢慢黑下来。<br>走累了，就找张长椅坐一会儿。</p>
     <div class="keys">
@@ -263,6 +273,6 @@
 <link rel="modulepreload" href="./src/net.js">
 <link rel="modulepreload" href="./src/post.js">
 <link rel="modulepreload" href="./src/reflect.js">
-<script type="module" src="./src/main.js?v=2.8.2"></script>
+<script type="module" src="./src/main.js?v=2.13.0"></script>
 </body>
 </html>

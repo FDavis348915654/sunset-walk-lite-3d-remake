@@ -7,7 +7,8 @@ import * as THREE from "three";
 import {
   HALF, CREEK_HALF, WATER_EDGE, TAU, clamp, lerp, mix, mulberry,
   pathX, creekX, creekSurf, riverX, riverHalf, riverSurf, groundH, zoneAt2, flowerFieldAt2, shade, fogCol,
-  ATM, GLSL_CLOUD
+  creekNear, riverNear, creekHalf, riverHalfEff, biomeMeadow, biomeAutumn, biomeConifer,
+  landAt, bridgeDeckY, ATM, GLSL_CLOUD
 } from "./world.js";
 
 const SEC = 240;          // 纵向分区长度
@@ -16,24 +17,33 @@ const ROWS = SEC / DZ;    // 30 段 → 31 行
 
 const LEFT = [-1500, -1270, -1090, -950, -840, -750, -680, -620, -566, -520, -490, -468];
 const CREEK = [-86, -56, -38, -24, -17, -14.8, -7, 0, 7, 14.8, 17, 24, 38, 56, 86];
-const MID = [-58, -30, 0, 30, 56, 58, 72, 96, 118, 124, 128, 142, 168, 198, 228];
+const MID = [-142, -112, -88, -72, -64, -58, -30, 0, 30, 56, 58, 72, 96, 118, 124, 128, 142, 168, 198, 228];   // v2.9.2：左侧补 5 列（-142..-64）以托住新地貌的细起伏
 const RIGHT = [960, 1040, 1150, 1300, 1480, 1700];
-const NCOL = LEFT.length + CREEK.length + MID.length + 13 + RIGHT.length;
+/* v2.12.0 地貌补列：峡谷岩壁（左 150~330 / 右 158~330）、高山山脚、宽谷环缘都要靠 150~420 这段的列才立得住。
+   原来这段只有 MID 右半（96..228 尚可）和左半（-142..-468 之间空 300+ 只有溪列）→ 岩壁会被插值抹平成缓坡。 */
+const EXTRA = [-405, -362, -322, -285, -250, -218, -188, -160, 262, 302, 346, 394];
+const NCOL = LEFT.length + CREEK.length + MID.length + EXTRA.length + 13 + RIGHT.length;   // 78（< 80 缓冲上限）
 
-/** 某一行 z 上的全部列（相对路中心 pathX(z) 的横向偏移），严格升序 */
+/** 某一行 z 上的全部列（相对路中心 pathX(z) 的横向偏移），严格升序（v2.12.0：乱序后排序归并，补列/溪列/河列互不覆盖） */
 function columnsAt(z, out) {
   const cc = creekX(z) - pathX(z);
   const rc = riverX(z) - pathX(z);
-  const rw = riverHalf(z);
+  // v2.9.0：溪/河的水面宽度随水文权重收窄（creekHalf / riverHalfEff）；地形列也按实际宽度收拢，
+  // 但留一个下限避免非水文段所有列挤在一点（那几段权重 <0.08，水面已不可见）
+  const cs = Math.max(0.12, creekNear(z));
+  const rw = riverHalf(z) * Math.max(0.08, riverNear(z));
   let n = 0;
   for (let i = 0; i < LEFT.length; i++) out[n++] = LEFT[i];
-  for (let i = 0; i < CREEK.length; i++) out[n++] = cc + CREEK[i];
+  for (let i = 0; i < CREEK.length; i++) out[n++] = cc + CREEK[i] * cs;
   for (let i = 0; i < MID.length; i++) out[n++] = MID[i];
   out[n++] = rc - rw - 92; out[n++] = rc - rw - 46; out[n++] = rc - rw - 14; out[n++] = rc - rw;
   out[n++] = rc - rw * 0.55; out[n++] = rc - rw * 0.15; out[n++] = rc; out[n++] = rc + rw * 0.15;
   out[n++] = rc + rw * 0.55; out[n++] = rc + rw; out[n++] = rc + rw + 14; out[n++] = rc + rw + 46; out[n++] = rc + rw + 92;
   for (let i = 0; i < RIGHT.length; i++) out[n++] = RIGHT[i];
-  // 极端情况下的兜底：保证升序（比如溪中心/河宽取极值时相邻列不交叉）
+  for (let i = 0; i < EXTRA.length; i++) out[n++] = EXTRA[i];
+  // 排序（插入排序：数组短且主体已按组大致有序）
+  for (let i = 1; i < n; i++) { const v = out[i]; let j = i - 1; while (j >= 0 && out[j] > v) { out[j + 1] = out[j]; j--; } out[j + 1] = v; }
+  // 兜底：保证相邻列至少隔 0.5（溪列/河列/路列位置固定，补列被挤开）
   for (let i = 1; i < n; i++) if (out[i] < out[i - 1] + 0.5) out[i] = out[i - 1] + 0.5;
   return n;
 }
@@ -119,7 +129,7 @@ const ss = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t
    - 陡坡：草少露干土/岩色（坡越陡越偏土褐）——由 _buildSection 传入坡度 slope
    - 花海区：浅暖黄绿；路肩：土色过渡；溪/河岸：泥沙 + 靠水的湿绿
    颜色整体比旧版降一点荧光感（旧基色 124,168,98 偏高饱和）。 */
-function terrainColor(x, z, h, px, slope, out) {
+function terrainColor(x, z, h, px, slope, hRoad, out) {
   const zd = zoneAt2(x, z), ff = flowerFieldAt2(x, z);
   const n1 = Math.sin(x * 0.0071 + z * 0.0083 + 0.6) * 0.5 + Math.sin(z * 0.0052 - x * 0.0039 + 2.1) * 0.5;   // 大块（~400-600u）
   const n2 = Math.sin(x * 0.021 - z * 0.017 + 1.3 + Math.sin(z * 0.009) * 1.2) * 0.5 + 0.5;                     // 中块（~120-200u）
@@ -138,37 +148,107 @@ function terrainColor(x, z, h, px, slope, out) {
   c = mix(c, [116, 102, 74], forest * clamp(n2 * 0.9 - 0.05, 0, 1) * 0.34);
   // 花海区：浅暖黄绿（成片小野花远看泛黄）
   c = mix(c, [156, 176, 104], ff * 0.36);
-  // 陡坡：草皮挂不住，露干土 / 岩色
-  const sl = clamp((slope - 0.32) / 0.85, 0, 1);
-  c = mix(c, [148, 130, 96], sl * 0.58);
-  c = mix(c, [120, 110, 84], clamp((slope - 1.05) / 1.1, 0, 1) * 0.45);
+  /* 地貌气候带（v2.9.0）：按 biomeMeadow / biomeAutumn / biomeConifer 三套长波权重给地表配色——
+     草甸暖黄绿、秋色林地面落满金褐落叶、针叶林偏暗冷松针层；权重平滑过渡 → 走远能看到地面色带渐渐变掉。 */
+  {
+    const md = biomeMeadow(z), au = biomeAutumn(z), cf = biomeConifer(z);
+    if (md > 0.01) {
+      c = mix(c, [126, 156, 98], md * 0.30);                                  // 草甸：更亮偏暖的草绿
+      c = mix(c, [184, 168, 108], md * clamp(n2 * 0.85, 0, 1) * 0.34);       // 大片金黄干草
+      c = mix(c, [176, 176, 112], md * ff * 0.30);                           // 花甸：泛黄
+    }
+    if (au > 0.01) {
+      c = mix(c, [136, 126, 86], au * 0.20);                                 // 秋色林地：偏暖偏土黄
+      c = mix(c, [162, 122, 76], au * forest * clamp(n2 * 0.9 + 0.15, 0, 1) * 0.42); // 林下落叶层（金褐）
+      c = mix(c, [182, 142, 84], au * clamp(n3 - 0.55, 0, 1) * 1.8 * 0.30);  // 零星亮落叶斑
+    }
+    if (cf > 0.01) {
+      c = mix(c, [68, 96, 78], cf * 0.34);                                   // 针叶林地表：暗冷绿
+      c = mix(c, [108, 94, 70], cf * clamp(forest * 0.7 + 0.15, 0, 1) * clamp(n2 * 0.8 + 0.1, 0, 1) * 0.40); // 松针/球果壳
+      c = mix(c, [112, 102, 88], cf * clamp((slope - 0.18) / 0.6, 0, 1) * 0.35); // 山地砾石多
+    }
+    const rn = riverNear(z);
+    if (rn > 0.01) {
+      const drr = Math.abs(x - riverX(z)) - riverHalf(z) * rn;
+      if (drr > -6 && drr < 90) c = mix(c, [92, 118, 86], rn * (1 - ss(18, 90, drr)) * 0.26); // 河岸湿绿带
+    }
+  }
+  /* 地貌分区配色（v2.12.0 峡谷/高山/宽谷；v2.13.0 加 台地/沙丘/冲沟）：宽谷更润更花、高山随高度转苔原黄褐→裸岩灰、峡谷岩壁为暖色砂岩层理、
+     台地顶偏干黄草 / 陡坎为浅黄褐层岩、沙丘偏暖沙色、冲沟劣地偏红土赭色 */
+  const LA = landAt(z), gg = LA.gorge, al = LA.alpine, bs = LA.basin, me = LA.mesa, du = LA.dune, gu = LA.gully;
+  if (bs > 0.01) {
+    c = mix(c, [104, 152, 94], bs * 0.28);                                   // 宽谷谷底：更润的草绿
+    c = mix(c, [162, 178, 108], bs * ff * 0.22);                             // 花甸偏黄亮
+  }
+  if (al > 0.01) {
+    const relH = h - hRoad;
+    c = mix(c, [110, 130, 100], al * 0.20);                                  // 高山草甸：偏冷绿
+    c = mix(c, [150, 140, 104], al * clamp((relH - 55) / 120, 0, 1) * 0.55); // 高处转黄褐苔原
+    c = mix(c, [152, 148, 138], al * clamp((relH - 150) / 130, 0, 1) * 0.62); // 再高：裸岩 / 高山苔原灰
+  }
+  if (me > 0.01) {
+    const relH = h - hRoad;
+    c = mix(c, [156, 142, 102], me * clamp((relH - 40) / 160, 0, 1) * 0.34); // 台地顶：干燥的黄褐草
+  }
+  if (du > 0.01) c = mix(c, [186, 168, 124], du * 0.40);                     // 沙丘：暖沙色草地
+  if (gu > 0.01) {
+    c = mix(c, [170, 136, 98], gu * 0.36);                                   // 冲沟劣地：赭红土
+    c = mix(c, [192, 160, 118], gu * clamp(n3 * 0.9 - 0.20, 0, 1) * 0.30);   // 露出的浅色土脊
+  }
+  // 陡坡：草皮挂不住，露干土 / 岩色（v2.9.2：新地貌有山脊与陡坡，岩壁分层更明显——灰褐岩层 + 陡崖受光面）
+  const sl = clamp((slope - 0.42) / 0.74, 0, 1);
+  c = mix(c, [148, 130, 96], sl * 0.60);
+  const rockK = clamp((slope - (0.98 - 0.34 * gg - 0.24 * al - 0.30 * me - 0.22 * gu)) / 0.92, 0, 1);   // 峡谷/高山/台地陡坎/冲沟壁更早露岩
+  c = mix(c, mix([122, 112, 98], [96, 92, 88], clamp(n3 * 0.65 + n4 * 0.35, 0, 1)), rockK * 0.62);   // 岩壁层理
+  c = mix(c, [132, 124, 112], clamp((slope - 1.85) / 1.3, 0, 1) * 0.36);                              // 陡崖受光面
+  if (al > 0.02 && rockK > 0.02) c = mix(c, [136, 130, 122], al * rockK * 0.42);   // 高山裸岩偏灰（花岗岩）
+  if (me > 0.02 && rockK > 0.02) {
+    // 台地陡坎：浅黄褐层岩（比峡谷砂岩浅一档，呈水平台阶）
+    const ms = 0.5 + 0.5 * Math.sin(h * 0.13 + n1 * 1.6 + n3 * 1.1);
+    c = mix(c, mix([206, 178, 138], [140, 114, 88], ms), me * rockK * 0.78);
+  }
+  if (gu > 0.02 && rockK > 0.02) c = mix(c, [166, 132, 100], gu * rockK * 0.55);   // 冲沟壁：赭色土岩
+  if (gg > 0.02) {
+    // 峡谷岩壁：暖色砂岩层理（按高度的水平色带 + 局部折皱）→ 与四周绿色缓丘形成强烈对比
+    const gr = gg * clamp((slope - 0.42) / 0.55, 0, 1);          // 从半坡起就是整面砂岩（不被草皮盖住）
+    if (gr > 0.02) {
+      const strata = 0.5 + 0.5 * Math.sin(h * 0.105 + n1 * 1.2 + n3 * 0.9);
+      const sand = mix([198, 162, 118], [120, 94, 70], strata);
+      c = mix(c, sand, gr * 0.84);
+      c = mix(c, [210, 180, 136], gr * clamp(strata - 0.66, 0, 1) * 2.4 * 0.36);         // 受光岩层亮带
+      c = mix(c, [74, 58, 46], gr * clamp(0.32 - strata, 0, 1) * 2.0 * 0.42);           // 凹进层的暗缝
+    }
+  }
   // 细纹明暗：打散大列距上的平涂感
   c = mix(c, [122, 158, 100], (n3 - 0.5) * 0.26 + (n4 - 0.5) * 0.16);
   // 路肩：由土色过渡到草色
   const off = Math.abs(x - px);
   if (off < HALF + 18) c = mix([172, 152, 112], c, clamp((off - HALF + 2) / 18, 0.16, 1));
-  // 溪岸 / 河岸 / 水下（v2.5.1 重写）：从草 → 湿绿岸带 → 砂石滩 → 湿沙（水线附近压暗）→ 水下河床（暗淤泥）逐级过渡
+  // 溪岸 / 河岸 / 水下（v2.5.1 重写，v2.9.0 按水文权重门控）：从草 → 湿绿岸带 → 砂石滩 → 湿沙（水线附近压暗）→ 水下河床逐级过渡。
+  // ★ 溪谷段/河岸段之外（权重≈0）不再画湿沙与河床色，否则会出现「干地上一条沙色带」。
   {
+    const cn = creekNear(z), rn = riverNear(z);
+    const cw = CREEK_HALF * cn;                 // 当前实际溪面半宽
     const dc = Math.abs(x - creekX(z));
-    if (dc < CREEK_HALF + 44) {
+    if (cn > 0.01 && dc < cw + 44) {
       const surf = creekSurf(z), above = h - surf;
-      c = mix(c, [146, 136, 108], ss(CREEK_HALF + 32, CREEK_HALF + 2, dc) * 0.58);          // 砂石滩
-      c = mix(c, [90, 128, 90], clamp(1 - Math.abs(dc - CREEK_HALF - 24) / 14, 0, 1) * 0.22); // 滩外湿绿岸带
-      const wet = 1 - ss(0.8, 7.5, above);                                                  // 水线上 7.5 单位内是湿沙
+      c = mix(c, [146, 136, 108], ss(cw + 32, cw + 2, dc) * 0.58 * cn);
+      c = mix(c, [90, 128, 90], clamp(1 - Math.abs(dc - cw - 24) / 14, 0, 1) * 0.22 * cn);
+      const wet = (1 - ss(0.8, 7.5, above)) * cn;
       c = mix(c, [88, 80, 64], wet * 0.68);
       { const dk = 1 - 0.18 * wet; c = [c[0] * dk, c[1] * dk, c[2] * dk]; }   // ★ c 是 [r,g,b] 数组，不能 c *= 数（会变 NaN）
-      const sub = 1 - ss(-3.5, 0.0, above);                                                 // 水下：暗淤泥 + 浅色砂石（透过浅水可见）
+      const sub = (1 - ss(-3.5, 0.0, above)) * cn;
       c = mix(c, mix([70, 76, 60], [120, 108, 82], clamp(n3 * 0.6 + n4 * 0.5, 0, 1)), sub * 0.80);
     }
-    const dr = Math.abs(x - riverX(z)), rw = riverHalf(z);
-    if (dr < rw + 42) {
+    const rw = riverHalf(z) * rn, dr = Math.abs(x - riverX(z));
+    if (rn > 0.01 && dr < rw + 42) {
       const surf = riverSurf(z), above = h - surf;
-      c = mix(c, [150, 142, 120], clamp((rw + 30 - dr) / 36, 0, 1) * 0.52);                 // 湖/河滩砂石
-      c = mix(c, [92, 128, 98], clamp(1 - Math.abs(dr - rw - 26) / 14, 0, 1) * 0.18);
-      const wet = 1 - ss(0.8, 7.5, above);
+      c = mix(c, [150, 142, 120], clamp((rw + 30 - dr) / 36, 0, 1) * 0.52 * rn);
+      c = mix(c, [92, 128, 98], clamp(1 - Math.abs(dr - rw - 26) / 14, 0, 1) * 0.18 * rn);
+      const wet = (1 - ss(0.8, 7.5, above)) * rn;
       c = mix(c, [90, 84, 68], wet * 0.66);
       { const dk = 1 - 0.17 * wet; c = [c[0] * dk, c[1] * dk, c[2] * dk]; }
-      const sub = 1 - ss(-3.5, 0.0, above);
+      const sub = (1 - ss(-3.5, 0.0, above)) * rn;
       c = mix(c, mix([68, 78, 66], [114, 108, 86], clamp(n3 * 0.6 + n4 * 0.5, 0, 1)), sub * 0.78);
     }
   }
@@ -375,10 +455,11 @@ const waterVert = `
   attribute float aDepth;   // 水深（水面高度 − 水下地形高度），由地形网格顶点带下来
   attribute vec2 aFlow;     // 顺流平流基坐标：世界 (x,z) mod 384 / 64（贴图平铺坐标；顶点里先取模，片元里数值小、mediump 安全）
   attribute vec2 aTan;      // 河道切向（下游 +z 为正向，xz 单位向量）
-  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth; varying vec2 vFlow; varying vec2 vTan;
+  attribute float aNear;    // v2.9.0 水文段权重（溪谷段 creekNear / 河岸段 riverNear）：0 时水面完全透明并让位给地形
+  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth; varying vec2 vFlow; varying vec2 vTan; varying float vNear;
   void main(){
     vec4 wp = modelMatrix * vec4(position, 1.0);
-    vWorld = wp.xyz; vUv = uv; vDepth = aDepth; vFlow = aFlow; vTan = aTan;
+    vWorld = wp.xyz; vUv = uv; vDepth = aDepth; vFlow = aFlow; vTan = aTan; vNear = aNear;
     vec4 mv = viewMatrix * wp;
     vFogDepth = -mv.z;
     gl_Position = projectionMatrix * mv;
@@ -390,8 +471,9 @@ const waterFrag = `
   uniform samplerCube tEnv, tEnvPrev;
   uniform sampler2D tFlow;                // 顺流涟漪 / 泡沫丝贴图（见 flowTexture）
   uniform float uEnvBlend;
-  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth; varying vec2 vFlow; varying vec2 vTan;
+  varying vec3 vWorld; varying float vFogDepth; varying vec2 vUv; varying float vDepth; varying vec2 vFlow; varying vec2 vTan; varying float vNear;
   void main(){
+    if (vNear < 0.01) discard;                  // v2.9.0：不在水文段内（权重≈0）的旧水面片元直接丢弃（水已退场）
     vec3 V = normalize(uCamPos - vWorld);
     float t = uTime, px = vWorld.x, pz = vWorld.z, ws = uWave;
     float dep = max(vDepth, 0.0);            // 0 岸边 → ~6 中心（世界单位）
@@ -522,7 +604,7 @@ const waterFrag = `
        浅水整片也偏透（能看清河床的沙石/淤泥），只有深水才接近不透明 */
     float aEdge = smoothstep(0.0, 0.85, dep + 0.10 * sin(px * 0.23 + pz * 0.19 - t * 1.0));
     float aShallow = mix(0.26, 1.0, smoothstep(0.12, 3.0, dep));
-    gl_FragColor = vec4(colL, uOpacity * aEdge * aShallow);
+    gl_FragColor = vec4(colL, uOpacity * aEdge * aShallow * smoothstep(0.04, 0.42, vNear));   // 权重过渡段水面渐显/渐隐（浅水/湖岸段 ~0.3 权重时也基本可见）
   }`;
 
 
@@ -540,7 +622,7 @@ export class TerrainSystem {
 
     this.terrainMat = new THREE.MeshLambertMaterial({ vertexColors: true });
     grainMat(this.terrainMat, 0.070, "terrain");
-    this.roadMat = new THREE.MeshLambertMaterial({ map: roadTexture(), color: 0xffffff, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+    this.roadMat = new THREE.MeshLambertMaterial({ map: roadTexture(), color: 0xffffff, vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
     grainMat(this.roadMat, 0.045, "road");
     this.flowTex = flowTexture();   // 顺流涟漪 / 泡沫数据贴图（溪、河共用）
 
@@ -592,13 +674,14 @@ export class TerrainSystem {
     // 第二遍：由高度网格算坡度（中心差分）→ 上色（陡坡露土、林下/向阳草色不同、干草斑……）
     for (let r = 0; r < rows; r++) {
       const z = z0 + r * DZ, px = pathX(z);
+      const hRoadRow = groundH(px, z);           // v2.12.0：该行路面高度（高山配色按「高出路面多少」判高度带）
       for (let cIdx = 0; cIdx < NCOL; cIdx++) {
         const vi = r * NCOL + cIdx, o = vi * 3;
         const cl = cIdx > 0 ? cIdx - 1 : cIdx, cr = cIdx < NCOL - 1 ? cIdx + 1 : cIdx;
         const ru = r > 0 ? r - 1 : r, rd = r < rows - 1 ? r + 1 : r;
         const gx = (hs[r * NCOL + cr] - hs[r * NCOL + cl]) / Math.max(1, xs[r * NCOL + cr] - xs[r * NCOL + cl]);
         const gz = (hs[rd * NCOL + cIdx] - hs[ru * NCOL + cIdx]) / Math.max(1, (rd - ru) * DZ);
-        terrainColor(xs[vi], z, hs[vi], px, Math.sqrt(gx * gx + gz * gz), rgb);
+        terrainColor(xs[vi], z, hs[vi], px, Math.sqrt(gx * gx + gz * gz), hRoadRow, rgb);
         _c.setRGB(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, THREE.SRGBColorSpace);
         col[o] = _c.r; col[o + 1] = _c.g; col[o + 2] = _c.b;
       }
@@ -620,17 +703,45 @@ export class TerrainSystem {
     terrain.receiveShadow = true; terrain.matrixAutoUpdate = false;
     grp.add(terrain);
 
-    /* —— 土路（略高于地形，带纹理的窄带） —— */
+    /* —— 土路（略高于地形，带纹理的窄带；v2.9.2 加顶点色：地貌色调 / 湿斑 / 落叶松针路缘 / 车辙压暗） —— */
     {
       const UC = [-1, -0.66, -0.33, 0, 0.33, 0.66, 1];
       const p = new Float32Array(rows * UC.length * 3), uv = new Float32Array(rows * UC.length * 2), id = [];
+      const rc = new Float32Array(rows * UC.length * 3);
       for (let r = 0; r < rows; r++) {
         const z = z0 + r * DZ, px = pathX(z);
+        const md = biomeMeadow(z), au = biomeAutumn(z), cf = biomeConifer(z);
+        // 路面基础色（乘在地表贴图上）：
+        //   草甸 → 明亮偏暖的沙土；秋色林 → 暖金褐、路缘堆着落叶；针叶林 → 偏冷暗的褐土、松针与湿气更重
+        let br = 1 + 0.05 * md - 0.04 * cf + 0.02 * au;
+        let bg = 1 + 0.03 * md - 0.06 * cf - 0.05 * au;
+        let bb = 1 - 0.02 * md - 0.10 * cf - 0.14 * au;
+        // 湿斑/浅水洼（低频斑块）：略压暗、偏冷，像刚下过雨的路面
+        const damp = clamp((Math.sin(z * 0.013 + 1.2) * 0.5 + 0.5) * (0.62 + 0.38 * Math.sin(z * 0.047 + 0.7)) - 0.42, 0, 1) / 0.58;
+        const wet = clamp(damp * 1.1, 0, 1);
+        // 落叶 / 松针堆积（沿路缘更厚，随 z 成片）
+        const leafN = clamp(Math.sin(z * 0.019 + 2.1) * 0.5 + 0.5, 0, 1);
+        const leafK = clamp((0.75 * au + 0.85 * cf) * (0.35 + 0.65 * leafN), 0, 1);
         for (let i = 0; i < UC.length; i++) {
-          const x = px + UC[i] * HALF, y = groundH(x, z) + 0.32;
-          const o = (r * UC.length + i) * 3;
+          const x = px + UC[i] * HALF;
+          const by = bridgeDeckY(x, z);   // v2.13.1：桥跨内路面带压到木桥面下隐藏（冲沟从路下穿过）
+          const y = by > -1e8 ? by - 1.4 : groundH(x, z) + 0.32;
+          const k = r * UC.length + i, o = k * 3;
           p[o] = x; p[o + 1] = y; p[o + 2] = z;
-          uv[(r * UC.length + i) * 2] = (UC[i] + 1) * 0.5; uv[(r * UC.length + i) * 2 + 1] = z / 300;
+          uv[k * 2] = (UC[i] + 1) * 0.5; uv[k * 2 + 1] = z / 300;
+          // 路缘/车辙明暗：中间被踩亮一点，两侧路缘草屑压暗
+          const aU = Math.abs(UC[i]);
+          const edge = clamp((aU - 0.55) / 0.45, 0, 1);
+          let mr = br * (1 - 0.06 * aU), mg = bg * (1 - 0.05 * aU), mb = bb * (1 - 0.04 * aU);
+          // 落叶/松针：沿路缘更明显，向路中渐淡
+          const lk = leafK * (0.18 + 0.82 * edge);
+          if (lk > 0.01) {
+            const lr = mix([1, 1, 1], au > cf ? [0.92, 0.70, 0.42] : [0.66, 0.58, 0.42], clamp(lk, 0, 1));
+            mr *= lr[0]; mg *= lr[1]; mb *= lr[2];
+          }
+          // 湿斑（中心与车辙更集中）
+          if (wet > 0.01) { const wk = wet * (1 - 0.25 * edge); mr *= 1 - 0.16 * wk; mg *= 1 - 0.13 * wk; mb *= 1 - 0.08 * wk; }
+          rc[k * 3] = clamp(mr, 0.55, 1.15); rc[k * 3 + 1] = clamp(mg, 0.55, 1.15); rc[k * 3 + 2] = clamp(mb, 0.55, 1.15);
           if (r < ROWS && i < UC.length - 1) {
             const a = r * UC.length + i, b = a + 1, c2 = a + UC.length, d = c2 + 1;
             id.push(a, c2, b, b, c2, d);
@@ -640,6 +751,7 @@ export class TerrainSystem {
       const rg = new THREE.BufferGeometry();
       rg.setAttribute("position", new THREE.BufferAttribute(p, 3));
       rg.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+      rg.setAttribute("color", new THREE.BufferAttribute(rc, 3));
       rg.setIndex(id); rg.computeVertexNormals(); rg.computeBoundingSphere();
       const road = new THREE.Mesh(rg, this.roadMat);
       road.receiveShadow = true; road.matrixAutoUpdate = false;
@@ -648,12 +760,16 @@ export class TerrainSystem {
 
     /* —— 小溪水面 —— */
     {
-      const W = CREEK_HALF * WATER_EDGE, UC = [-1, -0.5, 0, 0.5, 1];
+      const UC = [-1, -0.5, 0, 0.5, 1];
       const p = new Float32Array(rows * UC.length * 3), uv = new Float32Array(rows * UC.length * 2), dep = new Float32Array(rows * UC.length), id = [];
       const flw = new Float32Array(rows * UC.length * 2), tanA = new Float32Array(rows * UC.length * 2);
+      const nearA = new Float32Array(rows * UC.length);
+      let nearMax = 0;
       const wrap384 = (v) => ((v % 384) + 384) % 384 / 64;
       for (let r = 0; r < rows; r++) {
         const z = z0 + r * DZ, cx = creekX(z), y = creekSurf(z);
+        const wn = creekNear(z); if (wn > nearMax) nearMax = wn;
+        const W = CREEK_HALF * wn * WATER_EDGE;   // v2.9.0：水面宽度随溪谷段权重收窄（与地形岸线一致）
         // 河道切向（下游 +z）：中心线差分 dx/dz → 归一化 (tx, tz)
         const dxt = creekX(z + 6) - creekX(z - 6), tl = Math.hypot(dxt, 12) || 1, tx = dxt / tl, tz = 12 / tl;
         for (let i = 0; i < UC.length; i++) {
@@ -663,6 +779,7 @@ export class TerrainSystem {
           uv[k2] = (UC[i] + 1) * 0.5; uv[k2 + 1] = z / 60;
           flw[k2] = wrap384(x); flw[k2 + 1] = wrap384(z);
           tanA[k2] = tx; tanA[k2 + 1] = tz;
+          nearA[r * UC.length + i] = wn;
           if (r < ROWS && i < UC.length - 1) {
             const a = r * UC.length + i, b = a + 1, c2 = a + UC.length, d = c2 + 1;
             id.push(a, c2, b, b, c2, d);
@@ -675,11 +792,12 @@ export class TerrainSystem {
       cg.setAttribute("aDepth", new THREE.BufferAttribute(dep, 1));
       cg.setAttribute("aFlow", new THREE.BufferAttribute(flw, 2));
       cg.setAttribute("aTan", new THREE.BufferAttribute(tanA, 2));
+      cg.setAttribute("aNear", new THREE.BufferAttribute(nearA, 1));
       cg.setIndex(id); cg.computeBoundingSphere();
       const creek = new THREE.Mesh(cg, this.creekMat);
       creek.renderOrder = 2; creek.matrixAutoUpdate = false;
       creek.layers.set(2);   // 只给主相机看（主相机启用 layer 2）；倒影相机只看 layer 0 → 倒影里不出现水面
-      grp.add(creek);
+      if (nearMax > 0.02) grp.add(creek);    // v2.9.0：非溪谷段（权重≈0）不挂水面 → 省 draw call
     }
 
     /* —— 河流 / 湖泊水面 —— */
@@ -687,9 +805,13 @@ export class TerrainSystem {
       const RSTEP = 3, rrows = ROWS / RSTEP + 1, UC = [-1, -0.7, -0.35, 0, 0.35, 0.7, 1];
       const p = new Float32Array(rrows * UC.length * 3), uv = new Float32Array(rrows * UC.length * 2), dep = new Float32Array(rrows * UC.length), id = [];
       const flw = new Float32Array(rrows * UC.length * 2), tanA = new Float32Array(rrows * UC.length * 2);
+      const nearA = new Float32Array(rrows * UC.length);
+      let nearMax = 0;
       const wrap384 = (v) => ((v % 384) + 384) % 384 / 64;
       for (let r = 0; r < rrows; r++) {
-        const z = z0 + r * RSTEP * DZ, rx = riverX(z), rw = riverHalf(z) * WATER_EDGE, y = riverSurf(z);
+        const z = z0 + r * RSTEP * DZ, rx = riverX(z), y = riverSurf(z);
+        const wn = riverNear(z); if (wn > nearMax) nearMax = wn;
+        const rw = riverHalf(z) * wn * WATER_EDGE;   // v2.9.0：河道/湖面宽度随河岸段权重收窄
         const dxt = riverX(z + 12) - riverX(z - 12), tl = Math.hypot(dxt, 24) || 1, tx = dxt / tl, tz = 24 / tl;
         for (let i = 0; i < UC.length; i++) {
           const x = rx + UC[i] * rw, o = (r * UC.length + i) * 3, k2 = (r * UC.length + i) * 2;
@@ -698,6 +820,7 @@ export class TerrainSystem {
           uv[k2] = (UC[i] + 1) * 0.5; uv[k2 + 1] = z / 120;
           flw[k2] = wrap384(x); flw[k2 + 1] = wrap384(z);
           tanA[k2] = tx; tanA[k2 + 1] = tz;
+          nearA[r * UC.length + i] = wn;
           if (r < rrows - 1 && i < UC.length - 1) {
             const a = r * UC.length + i, b = a + 1, c2 = a + UC.length, d = c2 + 1;
             id.push(a, c2, b, b, c2, d);
@@ -710,11 +833,12 @@ export class TerrainSystem {
       rg.setAttribute("aDepth", new THREE.BufferAttribute(dep, 1));
       rg.setAttribute("aFlow", new THREE.BufferAttribute(flw, 2));
       rg.setAttribute("aTan", new THREE.BufferAttribute(tanA, 2));
+      rg.setAttribute("aNear", new THREE.BufferAttribute(nearA, 1));
       rg.setIndex(id); rg.computeBoundingSphere();
       const river = new THREE.Mesh(rg, this.riverMat);
       river.renderOrder = 2; river.matrixAutoUpdate = false;
       river.layers.set(2);
-      grp.add(river);
+      if (nearMax > 0.02) grp.add(river);    // v2.9.0：非河岸段不挂水面
     }
 
     grp.matrixAutoUpdate = false;

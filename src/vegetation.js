@@ -6,7 +6,9 @@
 import * as THREE from "three";
 import {
   VEG, CG, CH, HALF, TAU, clamp, lerp, mix, groundH, pathX, getGenChunk, mulberry, PICKS, CREEK_HALF,
-  ATM, GLSL_CLOUD, GLSL_SHADE_VERT, fenceModules, creekX, inWater, zoneAt2
+  ATM, GLSL_CLOUD, GLSL_SHADE_VERT, fenceModules, creekX, inWater, zoneAt2,
+  creekNear, riverNear, riverX, riverHalf, biomeMeadow, biomeAutumn, biomeConifer,
+  riverSurf, creekSurf, pastureSideAt, pastureGapAt, FINGER_NAMES, cabinTrailAt, cabinTrailDist, landAt
 } from "./world.js";
 import { terrainSurfH, makeSurfSampler } from "./terrain.js";
 
@@ -16,6 +18,9 @@ function colLin(r, g, b) { _tc.setRGB(clamp(r, 0, 255) / 255, clamp(g, 0, 255) /
 function hexLin(hex) { _tc.set(hex); return [_tc.r, _tc.g, _tc.b]; }
 
 const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(0, 1, 0), _q1 = new THREE.Quaternion();
+/** 空间哈希 0..1（v2.11.0：逐顶点着色/几何抖动用的确定性伪随机） */
+const _h3 = (x, y, z) => { const s = Math.sin(x * 12.9898 + y * 78.233 + z * 37.719) * 43758.5453; return s - Math.floor(s); };
+const _c255 = (c, k, t) => mix(c, k, clamp(t, 0, 1));
 const UVS = 1 / 46;   // 道具贴图（木纹 / 铸铁）世界尺度：46 单位 = 贴图 1 次重复
 class GeoBuilder {
   constructor() { this.p = []; this.n = []; this.c = []; this.u = []; }
@@ -58,6 +63,19 @@ class GeoBuilder {
     const p = ng.attributes.position.array, n = ng.attributes.normal.array;
     const ua = ng.attributes.uv ? ng.attributes.uv.array : null;
     for (let i = 0, k = 0; i < p.length; i += 3, k += 2) {
+      this.p.push(p[i], p[i + 1], p[i + 2]); this.n.push(n[i], n[i + 1], n[i + 2]); this.c.push(c[0], c[1], c[2]);
+      this.u.push(ua ? (uvS ? ua[k] * uvS[0] : ua[k]) : 0, ua ? (uvS ? ua[k + 1] * uvS[1] : ua[k + 1]) : 0);
+    }
+    g.dispose(); if (ng !== g) ng.dispose(); return this;
+  }
+  /** 合入几何 + 逐顶点着色：fn(x,y,z,nx,ny,nz) → [r,g,b]（0..255，按局部坐标）——v2.11.0 小物件精致化用（苔/湿痕/年轮/径向渐变） */
+  addGeoFn(g, fn, uvS = null) {
+    const ng = g.index ? g.toNonIndexed() : g;
+    const p = ng.attributes.position.array, n = ng.attributes.normal.array;
+    const ua = ng.attributes.uv ? ng.attributes.uv.array : null;
+    for (let i = 0, k = 0; i < p.length; i += 3, k += 2) {
+      const rgb = fn(p[i], p[i + 1], p[i + 2], n[i], n[i + 1], n[i + 2]);
+      const c = colLin(rgb[0], rgb[1], rgb[2]);
       this.p.push(p[i], p[i + 1], p[i + 2]); this.n.push(n[i], n[i + 1], n[i + 2]); this.c.push(c[0], c[1], c[2]);
       this.u.push(ua ? (uvS ? ua[k] * uvS[0] : ua[k]) : 0, ua ? (uvS ? ua[k + 1] * uvS[1] : ua[k + 1]) : 0);
     }
@@ -274,6 +292,21 @@ function pickParts(k) {
       P("sph", 0xb9b6a6, 0, 2.0, 0, 4.3, 2.4, 3.4, 0, 0.5, 0),
       P("sph", 0xa6a393, 3.6, 1.4, 1.2, 2.3, 1.4, 1.9, 0, 0.2, 0),
       P("sph", 0xcfccc0, -2.8, 1.1, 1.6, 1.8, 1.15, 1.5, 0, 0.9, 0)
+    ];
+    case 8: return [   // 贝壳（v2.10.0）：扇形壳 + 内壁珠光 + 一点粉/褐斑
+      P("sph", 0xf0e2d0, 0, 2.0, 0, 5.4, 2.0, 4.4, 0, 0.4, 0),
+      P("sph", 0xe2ccb2, 0, 2.8, -1.4, 3.8, 1.3, 2.4, 0, 0.4, 0),
+      P("sph", 0xfbf3e6, 0, 3.3, 0.5, 3.0, 0.95, 2.2, 0, 0.4, 0),
+      P("sph", 0xe9b9a8, -1.7, 2.7, 1.5, 1.0, 0.5, 1.2, 0, 0.2, 0),
+      P("sph", 0xd8c2a8, 1.9, 2.5, -0.6, 1.0, 0.5, 1.3, 0, 0.8, 0)
+    ];
+    case 9: return [   // 秋叶（v2.10.0）：平躺的金黄落叶 + 叶柄 + 叶脉
+      P("sph", 0xdfa05a, 0, 1.6, 0, 5.8, 0.55, 3.5, 0, 0.35, 0.09),
+      P("sph", 0xeec078, -1.4, 1.95, 0.2, 3.2, 0.5, 2.0, 0, 0.35, 0.09),
+      P("cyl", 0x9c6c3e, 4.9, 1.5, -1.35, 0.42, 3.8, 0.42, 0, 0.35, Math.PI / 2 + 0.22),
+      P("sph", 0xc98848, 0.4, 2.1, 0, 4.8, 0.28, 0.55, 0, 0.35, 0.09),
+      P("sph", 0xc98848, -0.2, 2.05, 1.05, 3.3, 0.26, 0.45, 0, 1.05, 0.09),
+      P("sph", 0xc98848, -0.2, 2.05, -1.05, 3.3, 0.26, 0.45, 0, -0.35, 0.09)
     ];
     default: {         // 蒲公英：细茎 + 两片基生叶 + 白色绒球
       const parts = [
@@ -778,6 +811,73 @@ function metalTexture() {
   return t;
 }
 
+/** 秸秆贴图（v2.11.0：干草卷 matHay 用）——浅米底 + 沿 U 向的短草秆笔触 + 暗缝 + 亮秆；无缝平铺 */
+function strawTexture() {
+  const S = 128;
+  const c = document.createElement("canvas"); c.width = c.height = S;
+  const g = c.getContext("2d");
+  g.fillStyle = "rgb(226, 210, 176)"; g.fillRect(0, 0, S, S);
+  const r = mulberry(3371);
+  // 底层暗缝（阴影）
+  for (let i = 0; i < 26; i++) {
+    const y = r() * S, h = 1 + r() * 3;
+    g.fillStyle = `rgba(120, 92, 52, ${(0.06 + r() * 0.10).toFixed(3)})`;
+    for (const dy of [0, -S, S]) g.fillRect(0, y + dy, S, h);
+  }
+  // 草秆：细长短横线（略斜、首尾错位），浅金/亮白/深褐三档
+  for (let i = 0; i < 620; i++) {
+    const x = r() * S, y = r() * S, len = 8 + r() * 26, lw = 0.7 + r() * 1.3, a = (r() - 0.5) * 0.16;
+    const t = r();
+    g.strokeStyle = t < 0.42 ? `rgba(168, 132, 76, ${(0.16 + r() * 0.20).toFixed(3)})` : t < 0.82 ? `rgba(255, 238, 190, ${(0.20 + r() * 0.26).toFixed(3)})` : `rgba(248, 222, 160, ${(0.28 + r() * 0.30).toFixed(3)})`;
+    g.lineWidth = lw;
+    for (const dx of [0, -S, S]) for (const dy of [0, -S, S]) {
+      g.beginPath(); g.moveTo(x + dx, y + dy); g.lineTo(x + dx + Math.cos(a) * len, y + dy + Math.sin(a) * len); g.stroke();
+    }
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 4;
+  return t;
+}
+/** 石面贴图（v2.11.0：踏石/石堆/里程碑 matStone 用）——浅灰底 + 花岗岩颗粒 + 细裂纹 + 淡苔晕；无缝平铺 */
+function stoneTexture() {
+  const S = 128;
+  const c = document.createElement("canvas"); c.width = c.height = S;
+  const g = c.getContext("2d");
+  g.fillStyle = "rgb(208, 204, 194)"; g.fillRect(0, 0, S, S);
+  const r = mulberry(5587);
+  // 柔和斑块（受光面/矿物团）
+  for (let i = 0; i < 14; i++) {
+    const x = r() * S, y = r() * S, rr = 8 + r() * 22;
+    const gr = g.createRadialGradient(x, y, 0, x, y, rr);
+    const dark = r() < 0.5;
+    gr.addColorStop(0, dark ? `rgba(120, 116, 106, ${(0.07 + r() * 0.07).toFixed(3)})` : `rgba(244, 240, 230, ${(0.08 + r() * 0.08).toFixed(3)})`);
+    gr.addColorStop(1, "rgba(0,0,0,0)");
+    g.fillStyle = gr;
+    for (const dx of [0, -S, S]) for (const dy of [0, -S, S]) { g.beginPath(); g.arc(x + dx, y + dy, rr, 0, TAU); g.fill(); }
+  }
+  // 花岗岩颗粒
+  for (let i = 0; i < 900; i++) {
+    const x = r() * S, y = r() * S, rr = 0.5 + r() * 1.6;
+    g.fillStyle = r() < 0.6 ? `rgba(74, 70, 64, ${(0.10 + r() * 0.22).toFixed(3)})` : `rgba(250, 248, 240, ${(0.12 + r() * 0.22).toFixed(3)})`;
+    g.beginPath(); g.arc(x, y, rr, 0, TAU); g.fill();
+  }
+  // 细裂纹
+  for (let i = 0; i < 7; i++) {
+    let x = r() * S, y = r() * S;
+    g.strokeStyle = `rgba(66, 62, 56, ${(0.16 + r() * 0.16).toFixed(3)})`; g.lineWidth = 0.6 + r() * 0.5;
+    g.beginPath(); g.moveTo(x, y);
+    for (let k = 0; k < 5; k++) { x += (r() - 0.5) * 16; y += (r() - 0.5) * 16; g.lineTo(x, y); }
+    g.stroke();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 4;
+  return t;
+}
+
 /* ------------------------------ 共享材质 / 几何 ------------------------------ */
 function createKit() {
   const kit = {};
@@ -796,6 +896,10 @@ function createKit() {
   kit.matProp = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }); shadeFx(kit.matProp, "prop");
   // 道具材质（v2.7.0）：木料（木纹贴图，哑光）+ 铸铁/黄铜（铸铁贴图 + Phong 低高光，平滑法线 → 金属高光而非塑料纯色）
   kit.matWood = new THREE.MeshLambertMaterial({ map: woodTexture(), vertexColors: true }); shadeFx(kit.matWood, "wood");
+  // v2.11.0：小物件精致化新增三种「贴图×顶点色」材质 —— 与 matWood 同程序（shade2-mv，无新增着色器）
+  kit.matHay = new THREE.MeshLambertMaterial({ map: strawTexture(), vertexColors: true }); shadeFx(kit.matHay, "hay");
+  kit.matStone = new THREE.MeshLambertMaterial({ map: stoneTexture(), vertexColors: true }); shadeFx(kit.matStone, "stone");
+  kit.matBarkVC = new THREE.MeshLambertMaterial({ map: barkTexture(false), vertexColors: true }); shadeFx(kit.matBarkVC, "barkvc");
   kit.matMetal = new THREE.MeshPhongMaterial({ map: metalTexture(), vertexColors: true, shininess: 36, specular: 0x8a8a80 }); shadeFx(kit.matMetal, "metal");
   // 树/灌木/石脚下的柔和接触阴影（径向渐变暗斑，贴地；有真实阴影时加深根部、阴天/黄昏也不飘）
   kit.matAO = new THREE.MeshBasicMaterial({
@@ -937,6 +1041,765 @@ function createKit() {
     gb.box(32, 2.4, 1, -7, 73, 2.9, 0x86633f);
     gb.box(22, 2.4, 1, -12, 66, 2.9, 0x86633f);
     kit.geoSign = gb.build();
+  }
+  /* —— 场景布景小物件（v2.9.2 引入；v2.11.0 精致化重制）：倒木 / 树桩 / 玛尼堆 / 鸟屋桩 / 里程碑 ——
+     倒木/树桩用 matBarkVC（树皮贴图×顶点色：苔斑、年轮、干裂），石堆/里程碑用 matStone（石面贴图×顶点色），
+     鸟屋桩用 matWood（木纹）+ 三角山墙 / 出檐 / 洞沿 / 栖木；顶点色用 addGeoFn 逐顶点做苔、湿、受光渐变。 */
+  {
+    // 倒木：横卧断木（长 ~96、半径 8.4→7.0）+ 断枝残桩 + 两断口年轮面 + 朝上苔带 + 左端根张
+    const gb = new GeoBuilder();
+    const BARK = [126, 100, 72], BARK_D = [92, 72, 52], MOSS = [100, 130, 70];
+    const CUT = [198, 166, 118], CUT_D = [154, 120, 80], CUT_H = [130, 94, 60];
+    const truncY = (x) => 9.0 + Math.sin(x * 0.026 + 0.7) * 1.2 + x * 0.008;
+    const barkCol = (x, y, z, ny) => {
+      const ang = Math.atan2(z, y);
+      const streak = 0.5 + 0.5 * Math.sin(ang * 11 + Math.sin(x * 0.11) * 1.8);
+      let c = mix(BARK, BARK_D, clamp(0.62 - ny * 0.5, 0, 1) * 0.45 + streak * 0.3);
+      const mw = clamp((_h3(Math.round(x * 0.07), 0, Math.round(ang * 2.2) + 5) - 0.36) * 2.6, 0, 1) * clamp((ny - 0.12) * 2.4, 0, 1);
+      if (mw > 0.04) c = mix(c, MOSS, Math.min(0.72, mw));
+      return c;
+    };
+    {
+      const g = new THREE.CylinderGeometry(7.0, 8.4, 96, 12, 6, true);
+      g.rotateZ(-Math.PI / 2);
+      const pa = g.attributes.position;
+      for (let i = 0; i < pa.count; i++) {
+        const x = pa.getX(i), yy = pa.getY(i), z = pa.getZ(i), a = Math.atan2(z, yy);   // 旋转后截面中心已在 y=0（别再多减 9）
+        const k = 1 + 0.055 * Math.sin(a * 3 + x * 0.09) + 0.03 * Math.sin(a * 5 - x * 0.16 + 1.2);
+        pa.setXYZ(i, x, truncY(x) + yy * k, z * k);
+      }
+      g.computeVertexNormals();
+      gb.addGeoFn(g, (x, y, z, nx, ny) => barkCol(x, y - truncY(x), z, ny), [3.0, 2.3]);
+    }
+    // 断口年轮面（+x 大端 / −x 小端）
+    const cutFace = (x0, r, sign, seed) => {
+      const g = new THREE.CircleGeometry(r, 20);
+      g.rotateY(sign > 0 ? Math.PI / 2 : -Math.PI / 2);
+      g.translate(x0, truncY(x0), 0);
+      const yc = truncY(x0);
+      gb.addGeoFn(g, (x, y, z) => {
+        const dy = y - yc, rho = Math.hypot(dy, z), ang = Math.atan2(z, dy);
+        const ring = 0.5 + 0.5 * Math.sin(rho * 1.75 + seed + 0.35 * Math.sin(ang * 2 + rho * 0.3));
+        let c = mix(CUT_D, CUT, ring * 0.82 + 0.18 * _h3(x, y, z));
+        if (rho < 2.3) c = mix(c, CUT_H, 0.55 - rho * 0.18);
+        if (Math.abs(Math.sin(ang * 1.5 + seed * 2.1)) > 0.985) c = mix(c, [80, 58, 40], 0.55);
+        if (rho > r - 1.0) c = mix(c, [108, 80, 56], 0.62);
+        return c;
+      }, [1.7, 1.7]);
+    };
+    cutFace(47.7, 6.9, 1, 0.8);
+    cutFace(-47.7, 6.1, -1, 2.3);
+    // 断枝残桩（新断面偏浅）
+    const stub = (x, y, z, dx, dy, dz, len, r0, r1) => {
+      const dir = new THREE.Vector3(dx, dy, dz).normalize();
+      const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+      const g = new THREE.CylinderGeometry(r1, r0, len, 7, 2, true); g.translate(0, len / 2, 0);
+      g.applyQuaternion(q); g.translate(x, y, z);
+      gb.addGeoFn(g, (px, py, pz, nx, ny) => mix(barkCol(px, py - truncY(px), pz, ny), [146, 112, 76], 0.22), [0.8, 0.7]);
+      const tip = new THREE.CircleGeometry(r1, 7); tip.rotateX(-Math.PI / 2); tip.translate(0, len, 0);
+      tip.applyQuaternion(q); tip.translate(x, y, z);
+      gb.addGeoFn(tip, () => mix(CUT, [176, 142, 96], 0.4), [0.45, 0.45]);
+    };
+    stub(9, 15.4, 3.4, 0.42, 0.86, 0.28, 16, 3.3, 2.2);
+    stub(-17, 14.6, -3.0, -0.5, 0.82, -0.28, 13, 2.9, 1.8);
+    stub(25, 12.6, 3.6, 0.2, 0.55, 0.8, 5.5, 1.9, 1.2);
+    // 根部根张（左端 3 条短根）
+    for (const [ry, rz] of [[0.75, 0.3], [-0.5, 0.75], [0.1, -0.9]]) {
+      const g = new THREE.CylinderGeometry(1.4, 3.4, 15, 6, 1, true); g.translate(0, 7.5, 0);
+      const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(-0.86, ry * 0.5, rz).normalize());
+      g.applyQuaternion(q); g.translate(-42, 8.6, 0);
+      gb.addGeoFn(g, (px, py, pz, nx, ny) => barkCol(px, py - truncY(px), pz, ny), [1.2, 0.8]);
+    }
+    kit.geoLog = gb.build();
+  }
+  {
+    // 树桩（v2.11.0）：带根张的老树桩——树皮纵棱（matBarkVC）+ 顶部年轮切面（偏心髓心/干裂/边皮）+ 4 条板根 + 苔
+    const gb = new GeoBuilder();
+    const BARK = [120, 96, 68], BARK_D = [90, 70, 50], MOSS = [100, 128, 70];
+    const CUT = [206, 174, 126], CUT_D = [160, 126, 84], HEART = [136, 98, 62];
+    const TR = 9.3, TH = 13.6;
+    {
+      const g = new THREE.CylinderGeometry(9.0, 11.2, 13.6, 14, 3, true);
+      const pa = g.attributes.position;
+      for (let i = 0; i < pa.count; i++) {
+        const x = pa.getX(i), y = pa.getY(i), z = pa.getZ(i), a = Math.atan2(z, x);
+        const fl = 1 + 0.055 * Math.sin(a * 6 + 0.8) + 0.03 * Math.sin(a * 3 - y * 0.2 + 1.9);
+        const flare = 1 + Math.max(0, 0.45 - (y + 6.8) / 13.6) * 0.20;
+        pa.setXYZ(i, x * fl * flare, y + 7.0, z * fl * flare);
+      }
+      g.computeVertexNormals();
+      gb.addGeoFn(g, (x, y, z, nx, ny) => {
+        const ang = Math.atan2(z, x);
+        const streak = 0.5 + 0.5 * Math.sin(ang * 9 + Math.sin(y * 0.45) * 1.3);
+        let c = mix(BARK, BARK_D, clamp(0.6 - ny * 0.5, 0, 1) * 0.45 + streak * 0.3);
+        const mw = clamp((_h3(Math.round(x * 0.1), 0, Math.round(z * 0.1) + 2) - 0.46) * 3.2, 0, 1) * clamp(1.3 - y / 9, 0, 1);
+        if (mw > 0.04) c = mix(c, MOSS, Math.min(0.68, mw));
+        return c;
+      }, [2.6, 0.9]);
+    }
+    {
+      const g = new THREE.CircleGeometry(TR, 22);
+      g.rotateX(-Math.PI / 2); g.translate(0, TH, 0);
+      gb.addGeoFn(g, (x, y, z) => {
+        const rho = Math.hypot(x - 0.8, z + 0.5), rr = Math.hypot(x, z), ang = Math.atan2(z, x);
+        const ring = 0.5 + 0.5 * Math.sin(rho * 2.5 + 0.55 * Math.sin(ang * 2));
+        let c = mix(CUT_D, CUT, ring * 0.8 + 0.2 * _h3(x, 0, z));
+        if (rho < 1.9) c = mix(c, HEART, 0.55);
+        if (rr > TR - 1.2) c = mix(c, [104, 78, 54], 0.62);
+        if (Math.abs(Math.sin(ang * 2.5 + 0.6)) > 0.986 && rr > 2.2 && rr < TR - 1.0) c = mix(c, [72, 52, 38], 0.7);
+        return c;
+      }, [1.6, 1.6]);
+    }
+    for (const [ax, az, len] of [[1, 0.2, 19], [-0.6, 1, 17], [-0.8, -0.7, 16], [0.3, -1, 15]]) {
+      const g = new THREE.CylinderGeometry(1.3, 4.0, len, 6, 1, true); g.translate(0, len / 2, 0);
+      const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(ax, -0.12, az).normalize());
+      g.applyQuaternion(q); g.translate(ax * 7.2, 5.0, az * 7.2);
+      gb.addGeoFn(g, (x, y, z, nx, ny) => mix(mix(BARK, BARK_D, 0.4), MOSS, clamp((_h3(x * 0.2, 0, z * 0.2) - 0.45) * 2.5, 0, 0.52)), [0.9, 0.6]);
+    }
+    kit.geoStump = gb.build();
+  }
+  {
+    // 玛尼堆 / 石堆（v2.11.0）：6 块渐小的风化叠石（不规则压扁）+ 堆脚 2 颗小石；matStone 贴图 + 逐顶点苔/落灰/压暗
+    const gb = new GeoBuilder();
+    const base = [[11.2, 4.3, 9.8, 0, 3.6, 0, 0.3], [9.4, 4.0, 8.5, 1.3, 9.4, 0.7, 1.1], [7.6, 3.5, 6.9, -1.2, 14.4, -0.5, 2.0],
+      [5.8, 2.9, 5.3, 0.7, 18.7, 0.6, 0.8], [3.8, 2.3, 3.5, -0.5, 22.2, -0.2, 1.5], [2.2, 1.7, 2.1, 0.4, 25.0, 0.3, 0.4]];
+    base.forEach(([sx, sy, sz, x, y, z, ry], bi) => {
+      const g = new THREE.IcosahedronGeometry(1, 1);
+      const pa = g.attributes.position;
+      for (let i = 0; i < pa.count; i++) {
+        const vx = pa.getX(i), vy = pa.getY(i), vz = pa.getZ(i);
+        const j = 0.86 + 0.28 * _h3(vx * 2.3 + bi, vy * 2.3, vz * 2.3);
+        pa.setXYZ(i, vx * sx * j, vy * sy * (0.88 + 0.24 * _h3(vz * 2 + bi, vy, vx * 2)), vz * sz * j);
+      }
+      g.rotateY(ry); g.translate(x, y + 1.2, z);
+      g.computeVertexNormals();
+      const tint = 0.92 + 0.16 * _h3(bi * 1.7, 0.3, 0.1);
+      gb.addGeoFn(g, (px, py, pz, nx, ny) => {
+        let c = mix([168, 164, 154], [132, 128, 118], _h3(px * 1.3 + bi, py * 1.3, pz * 1.3));
+        c = [c[0] * tint, c[1] * tint, c[2] * tint];
+        c = mix(c, [226, 220, 208], Math.max(0, ny - 0.3) * 0.5 * (0.5 + 0.5 * _h3(px, 0, pz)));
+        const moss = clamp((_h3(px * 0.9 + bi * 3, py * 0.4, pz * 0.9) - 0.42) * 2.2, 0, 1) * clamp((0.5 - ny) * 1.8, 0, 1) * clamp((y + sy - py) / sy * 1.3 + 0.15, 0, 1);
+        if (moss > 0.04) c = mix(c, [104, 128, 74], Math.min(0.62, moss));
+        if (ny < -0.3) c = mix(c, [52, 50, 46], 0.35);
+        return c;
+      }, [1.9, 1.9]);
+    });
+    for (const [x, z, r] of [[-9.6, 5.2, 2.6], [8.8, -5.6, 2.2]]) {
+      const g = new THREE.IcosahedronGeometry(1, 1); g.scale(r * 1.2, r * 0.74, r); g.rotateY(x); g.translate(x, r * 0.5, z);
+      gb.addGeoFn(g, (px, py, pz, nx, ny) => mix([152, 148, 138], [104, 128, 74], clamp((0.35 - ny) * _h3(px, py, pz) * 2.4, 0, 0.5)), [1.6, 1.6]);
+    }
+    kit.geoCairn = gb.build();
+  }
+  {
+    // 鸟屋桩（v2.11.0）：matWood 木纹——车削立柱（柱脚箍/柱帽）+ 小屋（箱体 + 角柱 + 三角山墙 + 出檐双坡顶 + 封檐板 + 脊木 + 洞沿/黑洞 + 栖木）
+    const gb = new GeoBuilder();
+    const POLE = [142, 112, 82], BODY = [214, 182, 138], TRIM = [170, 134, 94], ROOF = [130, 96, 66], ROOF_D = [102, 74, 50], HOLE = [32, 24, 18], DARK = [86, 62, 42];
+    gb.cyl(2.1, 2.9, 94, 0, 47, 0, POLE, 10);
+    gb.cyl(3.6, 4.2, 3.2, 0, 2.0, 0, TRIM, 10);
+    gb.cyl(3.4, 3.6, 2.2, 0, 87.0, 0, TRIM, 10);
+    gb.box(29, 1.8, 22, 0, 90.0, 0, TRIM);
+    for (const sx of [-1, 1]) gb.box(1.5, 7.6, 9.6, sx * 5.6, 86.6, 0, TRIM, 0, 0, sx * 0.38);   // 托架斜撑
+    gb.box(25, 19.5, 18, 0, 101.0, 0, BODY);
+    gb.box(26.6, 1.8, 19.6, 0, 91.7, 0, TRIM);
+    gb.box(1.7, 19.5, 19.6, -12.5, 101.0, 0, TRIM); gb.box(1.7, 19.5, 19.6, 12.5, 101.0, 0, TRIM);
+    gb.box(26.6, 1.5, 19.6, 0, 110.4, 0, TRIM);
+    {
+      const g = new THREE.CylinderGeometry(14.4, 14.4, 18.2, 3, 1, false, Math.PI, TAU);   // 三角山墙（压扁到屋面坡度）
+      g.rotateX(Math.PI / 2); g.scale(1, 0.35, 1); g.translate(0, 113.4, 0);
+      gb.addGeo(g, BODY, [0.5, 0.42]);
+      const ang = Math.atan2(7.56, 12.45);
+      for (const sx of [-1, 1]) {
+        const r = new THREE.BoxGeometry(16.6, 1.8, 23.4);
+        r.rotateZ(-sx * ang); r.translate(sx * 7.42, 114.86, 0);
+        gb.addGeo(r, sx < 0 ? ROOF : ROOF_D, [0.42, 0.28]);
+        const f = new THREE.BoxGeometry(16.8, 1.5, 1.5);       // 前后封檐板
+        f.rotateZ(-sx * ang);
+        f.translate(sx * 7.42, 114.5, 11.3); gb.addGeo(f, ROOF_D, [0.38, 0.09]);
+        const f2 = new THREE.BoxGeometry(16.8, 1.5, 1.5);
+        f2.rotateZ(-sx * ang); f2.translate(sx * 7.42, 114.5, -11.3); gb.addGeo(f2, ROOF_D, [0.38, 0.09]);
+      }
+      gb.box(2.8, 1.9, 23.8, 0, 119.0, 0, ROOF);              // 脊木
+    }
+    {
+      const rim = new THREE.CylinderGeometry(4.8, 5.0, 1.4, 16); rim.rotateX(Math.PI / 2); rim.translate(0, 103.0, 9.2);
+      gb.addGeo(rim, TRIM, [0.3, 0.1]);
+      const hole = new THREE.CylinderGeometry(3.3, 3.3, 1.0, 16); hole.rotateX(Math.PI / 2); hole.translate(0, 103.0, 9.8);
+      gb.addGeo(hole, HOLE, [0.16, 0.06]);
+      const ring = new THREE.TorusGeometry(3.4, 0.45, 5, 16); ring.translate(0, 103.0, 9.6);
+      gb.addGeo(ring, DARK, [0.3, 0.2]);
+      const perch = new THREE.CylinderGeometry(0.72, 0.95, 6.4, 7); perch.rotateX(Math.PI / 2); perch.translate(0, 97.2, 12.9);
+      gb.addGeo(perch, TRIM, [0.22, 0.14]);
+      const brace = new THREE.CylinderGeometry(0.55, 0.55, 4.8, 6); brace.rotateX(Math.PI / 2 - 0.72); brace.translate(0, 94.8, 10.9);
+      gb.addGeo(brace, TRIM, [0.22, 0.12]);
+    }
+    kit.geoBirdhouse = gb.build();
+  }
+  {
+    // 里程碑（v2.11.0）：圆顶石碑（碑身 + 半圆碑首 + 倒角底座）+ 白漆带（带剥落）+ 刻痕数字；matStone 贴图
+    const gb = new GeoBuilder();
+    const STONE = [176, 172, 160], STONE_D = [140, 136, 124], PAINT = [234, 226, 206], INK = [72, 62, 52], MOSS = [104, 128, 74];
+    const chip = (x, y, z) => _h3(x * 0.7, y * 0.7, z * 0.7);
+    gb.box(19.6, 2.6, 8.8, 0, 1.3, 0, STONE_D);           // 底座
+    gb.box(18.6, 1.2, 7.8, 0, 3.2, 0, STONE);
+    gb.addGeoFn(new THREE.BoxGeometry(18, 19.5, 6.8).translate(0, 13.4, 0), (x, y, z, nx, ny) => {
+      let c = mix(STONE, STONE_D, 0.25 + 0.5 * chip(x, y, z));
+      if (ny > 0.5) c = mix(c, [206, 202, 192], 0.4);
+      const mw = clamp((_h3(x * 0.4, 0, z * 0.4) - 0.45) * 2.4, 0, 1) * clamp((5.2 - y) / 3.2, 0, 1);
+      return mw > 0.05 ? mix(c, MOSS, Math.min(0.5, mw)) : c;
+    }, [1.4, 1.4]);
+    {
+      const top = new THREE.CylinderGeometry(8.95, 8.95, 6.8, 18, 1, false, 0, Math.PI);   // 半圆碑首（朝上）
+      top.rotateX(Math.PI / 2); top.rotateZ(Math.PI / 2); top.translate(0, 23.1, 0);   // 轴→Z、半圆→上半（圆顶）
+      gb.addGeoFn(top, (x, y, z, nx, ny) => {
+        let c = mix(STONE, STONE_D, 0.2 + 0.45 * chip(x, y, z));
+        if (ny > 0.35) c = mix(c, [208, 204, 194], 0.45);
+        return c;
+      }, [1.4, 1.4]);
+    }
+    {
+      // 白漆带：前后面 + 两侧薄片（略凸出 0.25），斑驳剥落（沿边掉漆 + 小缺口）
+      const band = (w, h, d, x, y, z) => gb.addGeoFn(new THREE.BoxGeometry(w, h, d).translate(x, y, z), (px, py, pz) => {
+        const n = _h3(Math.round(px * 1.4), Math.round(py * 1.4), 7.3);
+        return n < 0.13 ? mix(STONE, STONE_D, 0.6) : mix(PAINT, [214, 206, 186], n);
+      }, [0.9, 0.9]);
+      band(16.4, 5.6, 7.35, 0, 16.4, 0);
+      // 刻痕：两条横线 + 一条竖线（抽象里程刻痕）
+      gb.box(9.6, 1.5, 7.55, -1.6, 18.2, 0, INK);
+      gb.box(6.4, 1.5, 7.55, -3.2, 15.4, 0, INK);
+      gb.box(1.4, 4.2, 7.55, 4.6, 16.8, 0, INK);
+    }
+    kit.geoMile = gb.build();
+  }
+  /* ============================================================================
+   * v2.10.0 沿途地标与小景：小木屋 / 湖岸栈桥+小船 / 野餐桌 / 干草卷 / 稻草人 / 跨溪踏石 / 指路牌
+   * 全部顶点色几何（GeoBuilder）+ 现有材质（matWood 木纹 / matProp 纯顶点色），除指路牌文字图集外不新增贴图。
+   * ========================================================================== */
+  {
+    // 小木屋（针叶林林间空地）：毛石基座 + 原木墙（前后 7 层 / 左右错半层）+ 山墙 + 双坡屋顶 + 石烟囱 + 木门 + 窗台花箱 + 柴堆/劈柴墩
+    const gb = new GeoBuilder();
+    const ST = [150, 146, 136], STD = [120, 116, 108], LA = [138, 106, 74], LB = [118, 88, 60];
+    const RF = [94, 76, 62], RFD = [74, 60, 50], FR = [156, 120, 82], DR = [98, 70, 46];
+    const GL = [58, 72, 84], GLL = [186, 186, 160], FL = [114, 130, 86], FLR = [214, 96, 86];
+    gb.box(152, 22, 124, 0, -3, 0, ST);            // 毛石基座（下半沉进坡地，坡上也不悬空）
+    gb.box(144, 6, 116, 0, 9.6, 0, STD);
+    for (let k = 0; k < 7; k++) {                  // 原木墙
+      const y = 17 + k * 9.6 + 4.4, c = k % 2 ? LA : LB;
+      gb.rod(-66, y, 52, 66, y, 52, 5.6, 5.6, c, 8);
+      gb.rod(-66, y, -52, 66, y, -52, 5.6, 5.6, c, 8);
+      gb.rod(-66, y, -52, -66, y, 52, 5.8, 5.8, c, 8);
+      gb.rod(66, y, -52, 66, y, 52, 5.8, 5.8, c, 8);
+    }
+    for (const sx of [-1, 1]) {                    // 山墙：逐层收窄的横木
+      for (let k = 0; k < 5; k++) {
+        const hw = 52 * (1 - (k + 0.4) / 5.4);
+        gb.box(4.6, 9.4, hw * 2, sx * 66, 82 + k * 9.4, 0, k % 2 ? LA : LB);
+      }
+    }
+    {                                              // 双坡屋顶（两片斜板 + 出檐）+ 脊木
+      const th = Math.atan2(46, 62);
+      for (const sz of [-1, 1]) {
+        const g = new THREE.BoxGeometry(158, 7.2, 79);
+        g.rotateX(sz * th); g.translate(0, 106, sz * 30);
+        gb.addGeo(g, sz > 0 ? RF : RFD, [158 / 46, 44 / 46]);
+      }
+      gb.box(160, 6, 6, 0, 132, 0, RFD);
+    }
+    gb.box(25, 50, 3, -24, 41, 58.4, DR);          // 木门 + 门框 + 门把 + 门槛
+    gb.box(30, 4.4, 5.6, -24, 68, 58.5, FR);
+    gb.box(4, 52, 5.6, -38, 41, 58.5, FR); gb.box(4, 52, 5.6, -10, 41, 58.5, FR);
+    gb.box(3, 3, 2.4, -16, 42, 60.4, [200, 172, 104]);
+    gb.box(31, 8.4, 9, -24, 12.2, 58.6, STD);       // 门槛踏步：落到基座顶面（原来悬空 4.4）
+    for (const wx of [14, 44]) {                   // 正面两扇窗 + 窗台花箱
+      gb.box(25, 25, 3.2, wx, 49, 58.2, GL);
+      gb.box(20.5, 20.5, 3.5, wx, 49, 58.5, GLL);
+      gb.box(29, 3.2, 4.4, wx, 62.6, 58.6, FR); gb.box(29, 3.2, 4.4, wx, 35.4, 58.6, FR);
+      gb.box(3.2, 30, 4.4, wx - 12.9, 49, 58.6, FR); gb.box(3.2, 30, 4.4, wx + 12.9, 49, 58.6, FR);
+      gb.box(2.2, 22, 3.8, wx, 49, 58.9, FR); gb.box(22, 2.2, 3.8, wx, 49, 58.9, FR);
+      gb.box(31, 3.2, 6, wx, 33.2, 59.8, FR);
+      gb.box(26, 5.4, 5.4, wx, 35.0, 61.4, FL);
+      gb.box(20, 2.6, 3.2, wx, 37.6, 61.6, FLR);
+    }
+    gb.box(3.2, 23, 23, -73.2, 49, 4, GLL);       // 左墙侧窗
+    gb.box(4.4, 3.2, 27, -73.4, 61.6, 4, FR); gb.box(4.4, 3.2, 27, -73.4, 36.4, 4, FR);
+    gb.box(4.4, 28, 3.2, -73.4, 49, -9.6, FR); gb.box(4.4, 28, 3.2, -73.4, 49, 17.6, FR);
+    gb.box(24, 118, 24, 44, 60, -46, STD);        // 石烟囱（穿出屋顶）
+    gb.box(28, 6, 28, 44, 121, -46, ST);
+    gb.box(15, 5, 15, 44, 125, -46, [62, 58, 54]);
+    for (let r = 0; r < 4; r++) for (let c2 = 0; c2 < 3; c2++) {   // 右墙外柴堆
+      const yy = 9 + r * 5.4 + (r % 2) * 0.6, zz = -18 + c2 * 6.4 + (r % 2 ? 3.2 : 0);
+      gb.rod(80 + (c2 % 2) * 1.2, yy, zz - 14, 80 + (c2 % 2) * 1.2, yy, zz + 14, 2.7, 2.6,
+        mix([150, 112, 74], [120, 90, 60], ((r * 3 + c2) % 5) / 5), 7);
+    }
+    gb.cyl(11, 12.5, 13, 86, 6.5, 34, [116, 90, 62], 9);           // 劈柴墩 + 斧头
+    gb.cyl(9.5, 9.5, 1.2, 86, 13.6, 34, [180, 150, 108], 9);
+    gb.rod(86, 14.5, 34, 95, 24, 40, 1.1, 0.9, [150, 120, 84], 6);
+    gb.box(8.5, 5.2, 1.4, 96.6, 25.6, 41.2, [132, 134, 138], 0.5, 0, 0.5);
+    kit.geoCabin = gb.build();
+    // v2.10.1：整屋放大 1.75×（原来的门只有 0.69×1.39m、屋身 4.2×3.4m，像小矮人的屋）；
+    // 放大后屋身 ≈ 7.4×6.0m、脊高 ≈ 6.5m、门 1.2×2.4m，窗 1.2×1.2m —— 正常的林间木屋尺度。
+    kit.geoCabin.scale(1.75, 1.75, 1.75);
+    kit.geoCabin.computeBoundingSphere();
+  }
+  {
+    // 野餐桌（v2.11.0 重制；matWood 木纹）：6 条桌板（长短/色差/微翘）+ 端部横撑与螺栓帽 + 双板长凳（带托） + A 字腿（脚垫/螺栓）+ 端横梁 + 中撑
+    const gb = new GeoBuilder();
+    const W = [204, 164, 116], WM = [188, 150, 104], WD = [162, 126, 88], WDD = [138, 106, 72], BOLT = [92, 96, 92];
+    const rndP = mulberry(7717);
+    for (let i = 0; i < 6; i++) {
+      const z = (i - 2.5) * 4.9 + (rndP() - 0.5) * 0.3, len = 72 + (rndP() - 0.5) * 1.6;
+      gb.box(len, 2.0, 4.4, (rndP() - 0.5) * 0.8, 26.2 + (rndP() - 0.5) * 0.2, z, mix(i % 2 ? W : WM, WD, rndP() * 0.35), 0, (rndP() - 0.5) * 0.012, 0);
+    }
+    for (const sx of [-1, 1]) {
+      gb.box(3.8, 2.6, 29.5, sx * 29.5, 23.6, 0, WDD);
+      for (const sz of [-1, 1]) gb.cyl(1.15, 1.15, 0.7, sx * 29.5, 27.55, sz * 10.5, BOLT, 8);
+    }
+    for (const sz of [-1, 1]) {
+      for (const dz of [-2.15, 2.15]) gb.box(72, 1.9, 3.9, 0, 15.1, sz * 23.2 + dz, mix(W, WM, rndP() * 0.5));
+      for (const sx of [-1, 1]) {
+        gb.box(4.0, 2.2, 12.6, sx * 29.5, 13.0, sz * 23.2, WDD);
+        gb.cyl(1.0, 1.0, 0.6, sx * 29.5, 16.15, sz * 25.3, BOLT, 8);
+      }
+    }
+    for (const sx of [-29.5, 29.5]) {
+      for (const sz of [-1, 1]) {
+        gb.rod(sx, 0, sz * 28.5, sx, 25.2, sz * 9.2, 2.0, 1.55, WD, 7);
+        gb.box(4.6, 2.4, 4.6, sx, 0.8, sz * 28.5, WDD);
+        gb.cyl(1.3, 1.3, 5.4, sx + 2.3, 20.4, sz * 13.7, BOLT, 8);
+      }
+      gb.box(3.6, 2.8, 40.5, sx, 11.6, 0, WD);
+    }
+    gb.box(58, 2.2, 2.0, 0, 11.6, 0, WD);
+    kit.geoPicnic = gb.build();
+  }
+  {
+    // 湖岸木栈桥 + 泊在桥边的小木船（本地原点 = 桥面起点顶面中线；+x 朝湖心，桥面 x∈[-12,150]、z∈[-26,26]）
+    const gb = new GeoBuilder();
+    const P = [192, 158, 114], PD = [152, 122, 86], PL = [208, 174, 130], POST = [118, 94, 68], POSTD = [94, 74, 54], ROPE = [172, 154, 118];
+    const X0 = -12, X1 = 150, HW = 26;
+    for (const sz of [-1, 1]) gb.box(X1 - X0 - 4, 5.2, 5.6, (X0 + X1) / 2, -4.8, sz * 15, PD);   // 纵梁
+    let k = 0;
+    for (let x = X0 + 3.6; x < X1; x += 8.2, k++) {          // 桥面板
+      const j = Math.abs((Math.sin(k * 12.9898) * 43758.5453) % 1);
+      gb.box(7.4, 2.4, HW * 2 + (j > 0.5 ? 2 : -1.4), x, -1.2, 0, mix(j < 0.5 ? P : PL, PD, j * 0.4));
+    }
+    const PX = [-8, 38, 84, 130, 148];
+    for (const px of PX) for (const sz of [-1, 1]) {         // 桥桩（入水 44）+ 桩帽
+      gb.rod(px, -44, sz * 23, px, 10, sz * 23, 4.3, 3.6, sz > 0 ? POST : POSTD, 8);
+      gb.cyl(4.5, 4.5, 1.8, px, 10.4, sz * 23, [134, 108, 78], 8);
+    }
+    for (const sz of [-1, 1]) for (let s = 0; s < 3; s++) {  // 桩顶缆绳（两段中间略垂）
+      const xa = PX[s], xb = PX[s + 1], xm = (xa + xb) / 2;
+      gb.rod(xa, 10.6, sz * 23, xm, 5.4, sz * 23, 0.75, 0.75, ROPE, 4);
+      gb.rod(xm, 5.4, sz * 23, xb, 10.6, sz * 23, 0.75, 0.75, ROPE, 4);
+    }
+    {                                                        // 小木船（封闭旋转体剖面压扁：船壳 + 坐板 + 桨 + 系缆）
+      const bp = [[0.05, 0], [0.6, 0.16], [0.9, 0.42], [1.0, 0.66], [0.94, 0.9], [0.72, 1.0], [0.05, 0.92]].map(([r, y]) => new THREE.Vector2(r, y));
+      const bg = new THREE.LatheGeometry(bp, 12);
+      bg.scale(44, 15, 14); bg.rotateY(0.10); bg.translate(130, -16.2, 47);
+      gb.addGeo(bg, [138, 98, 66]);
+      const rim = new THREE.CylinderGeometry(1.02, 0.8, 0.16, 12, 1, true);   // 船舷深色边（压扁环）
+      rim.scale(44, 3.2, 14); rim.rotateY(0.10); rim.translate(130, -3.4, 47);
+      gb.addGeo(rim, [104, 74, 50]);
+      gb.box(8, 1.6, 19, 111, -3.6, 47, [178, 144, 102]);
+      gb.box(8, 1.6, 19, 147, -3.6, 47, [178, 144, 102]);
+      gb.rod(94, -2.6, 52.5, 160, -2.2, 51, 0.85, 0.7, [160, 128, 90], 5);
+      gb.rod(96, -2.6, 42, 152, -2.2, 43, 0.85, 0.7, [160, 128, 90], 5);
+      gb.rod(148, 7.5, 23, 166, -2.0, 41, 0.65, 0.65, ROPE, 4);
+    }
+    kit.geoPier = gb.build();
+  }
+  {
+    // 木桥跨冲沟（v2.13.1）：原点 = (路中线, 桥位路面高, 桥位 z)，本地 x = 横向、z = 顺路方向、y = 上。
+    // 构造：石砌桥台（座石 + 压顶 + 翼墙 + 翼石柱）×2 + 3 组木排架（桩腿/帽梁/双道横系/X 斜撑，下段苔染、埋入沟底）
+    //   + 4 条纵梁（分段顺拱倾斜）+ 5 道横梁（端头垫木 + 螺栓帽）+ 16 排桥面板（每排 2 块错缝板、逐板色差、中段踩亮磨痕）
+    //   + 两侧栏杆（端柱加粗带宝珠 + 中柱 + 四棱尖帽 + 扶手/腰栏/地栿随拱 + 柱间 X 菱格）+ 铁螺栓。
+    const gb = new GeoBuilder(), gm = new GeoBuilder(), gs = new GeoBuilder();
+    const P1 = [202, 174, 136], P2 = [184, 156, 120], PD = [162, 134, 100], PG = [156, 144, 122];   // 桥面板（新/中/旧/风化灰）
+    const D1 = [132, 104, 74], D2 = [112, 88, 62], MOSS = [104, 106, 78], MOSS2 = [120, 114, 84];   // 梁 / 柱 / 苔染
+    const R1 = [208, 180, 142], R2 = [188, 160, 124], R3 = [158, 130, 98];                          // 扶手 / 腰栏 / 地栿
+    const ST1 = [176, 170, 158], ST2 = [152, 146, 134], ST3 = [136, 132, 122];                      // 桥台石
+    const BLT = [116, 112, 104];
+    const HALF = 62, CAM = 7;
+    const cam = (zz) => { const t = Math.abs(zz) >= HALF ? 1 : zz / HALF; return CAM * (1 - t * t); };
+    const dcam = (zz) => (Math.abs(zz) >= HALF ? 0 : -2 * CAM * zz / (HALF * HALF));
+    const hsh = (k) => { const v = Math.sin(k * 12.9898 + 3.7) * 43758.5453; return v - Math.floor(v); };
+
+    // ① 桥面板（横铺，沿 x 长 124；每排 2 块错缝板；逐板色差 + 中段踩亮磨痕）
+    const PW = 7.4, GAP = 0.72, STEP = PW + GAP;
+    for (let zz = -64, i = 0; zz <= 64; zz += STEP, i++) {
+      const h1 = hsh(i * 3.1), h2 = hsh(i * 5.7 + 1), h3 = hsh(i * 7.3 + 2);
+      const yT = cam(zz), sl = Math.atan(dcam(zz));
+      const cut = -10 + (h1 - 0.5) * 36;                            // 拼缝位置逐排错开
+      for (let s = 0; s < 2; s++) {
+        const xa = s === 0 ? -62 : cut + 0.35, xb = s === 0 ? cut - 0.35 : 62;
+        const cx = (xa + xb) / 2, w = xb - xa;
+        const base = mix(mix(P1, P2, h2), PD, 0.16 + 0.42 * hsh(i * 11 + s * 3));
+        const col = mix(base, PG, hsh(i * 13 + s * 7) * 0.30);
+        gb.box(w, 2.6, PW, cx, yT - 1.3 + (h3 - 0.5) * 0.35, zz, col, 0, 0, sl);
+      }
+      if (i % 2 === 0) gb.box(56, 0.5, PW * 0.52, (h1 - 0.5) * 4, yT + 0.16, zz, mix(P1, [234, 216, 184], 0.5), 0, 0, sl);
+    }
+    // ② 纵梁（4 条：x=±53 宽 9 高 12、±20 宽 7 高 12；沿 z 分 8 段顺拱倾斜）
+    for (const [sx, bw, col0] of [[-53, 9, D1], [53, 9, D1], [-20, 7, D2], [20, 7, D2]]) {
+      for (let k = 0; k < 8; k++) {
+        const z0 = -64 + k * 16, zc = z0 + 8;
+        gb.box(bw, 12, 16.4, sx, cam(zc) - 2.6 - 6 + 0.4, zc, mix(col0, D2, hsh(k * 2.3 + sx * 0.7) * 0.5), 0, 0, Math.atan(dcam(zc)));
+      }
+    }
+    // ③ 横梁（5 道：-64/-34/0/34/64；端头垫木 + 螺栓帽）
+    for (const zz of [-64, -34, 0, 34, 64]) {
+      const sl = Math.atan(dcam(zz));
+      gb.box(140, 8.5, 9, 0, cam(zz) - 2.6 - 12 - 4.25 + 0.4, zz, mix(D1, D2, hsh(zz * 0.7) * 0.4), 0, 0, sl);
+      for (const sx of [-1, 1]) {
+        gb.box(6, 4.4, 9.4, sx * 71.5, cam(zz) - 2.6 - 12 - 2.2, zz, D2, 0, 0, sl);
+        gm.rod(sx * 72.5, cam(zz) - 2.6 - 12 - 4.4, zz, sx * 75.6, cam(zz) - 2.6 - 12 - 4.4, zz, 1.8, 1.8, BLT, 6);
+      }
+    }
+    // ④ 木排架（3 组：z = -34 / 0 / +34；帽梁顶托横梁底；桩腿外叉埋到 -218；双道横系 + 两跨 X 斜撑）
+    for (const [zz, girtDrop] of [[-34, 44], [0, 66], [34, 44]]) {
+      const beamBot = cam(zz) - 2.6 - 12 - 8.5 + 0.4;
+      const capTop = beamBot + 0.5, capBot = capTop - 7.5, legTop = capBot + 1.6;
+      const yGirt = legTop - girtDrop, yMid = (legTop + yGirt) / 2;
+      gb.box(136, 7.5, 8, 0, (capTop + capBot) / 2, zz, D2, 0, 0, Math.atan(dcam(zz)));           // 帽梁
+      for (const sx of [-1, 1]) {
+        gb.rod(sx * 41, legTop, zz, sx * 43.4, -74, zz, 4.3, 5.0, mix(D1, D2, sx > 0 ? 0.2 : 0.55), 8);     // 桩腿上段
+        gb.rod(sx * 43.4, -74, zz, sx * 47, -218, zz, 5.0, 5.8, mix(MOSS, MOSS2, sx > 0 ? 0.35 : 0.7), 8);  // 桩腿下段（苔染）
+        gs.box(15, 9, 15, sx * 47, -221, zz, ST3);                                                          // 桩脚石墩
+      }
+      gb.box(96, 5.5, 6.5, 0, yGirt, zz, mix(D1, D2, 0.3));        // 下横系
+      gb.box(92, 5.0, 6.0, 0, yMid, zz, D2);                       // 中横系
+      for (const [ya, yb] of [[legTop - 4, yMid + 3.5], [yMid - 3.5, yGirt + 3.5]]) {
+        gb.rod(-41, ya, zz + 1.4, 42, yb, zz + 1.4, 2.3, 2.3, mix(D1, D2, 0.45), 5);
+        gb.rod(41, ya, zz - 1.4, -42, yb, zz - 1.4, 2.3, 2.3, mix(D1, D2, 0.6), 5);
+      }
+      for (const sx of [-1, 1]) for (const yy of [legTop - 1.5, yMid, yGirt]) gm.rod(sx * 41, yy, zz - 5.2, sx * 41, yy, zz + 5.2, 1.5, 1.5, BLT, 6);
+    }
+    // ⑤ 石砌桥台（两端）：座石（顶 -0.8，藏在桥面板下/路肩外）+ 翼墙 + 翼石柱
+    for (const s of [-1, 1]) {
+      gs.box(136, 44, 20, 0, -22.8, s * 77, ST1);
+      gs.box(142, 5, 22, 0, -3.2, s * 77, ST2);
+      for (const sx of [-1, 1]) {
+        gs.box(20, 38, 22, sx * 67, -15, s * 74, ST2);
+        gs.box(24, 5.5, 26, sx * 67, 6.4, s * 74, ST1);
+        gm.rod(sx * 57.5, 1.2, s * 74, sx * 57.5, 1.2, s * 63, 1.7, 1.7, BLT, 6);
+      }
+    }
+    // ⑥ 栏杆（两侧 x = ±60）：端柱带宝珠、中柱四棱尖帽；扶手 / 腰栏 / 地栿随拱；柱间 X 菱格；柱础与螺栓
+    const POST_Z = [-56, -37.33, -18.67, 0, 18.67, 37.33, 56];
+    for (const sx of [-1, 1]) {
+      const X = sx * 60;
+      for (let pi = 0; pi < POST_Z.length; pi++) {
+        const zz = POST_Z[pi], y0 = cam(zz), end = pi === 0 || pi === POST_Z.length - 1;
+        const pw = end ? 7.2 : 5.4, ph = end ? 54 : 46, py = y0 + ph / 2 - 1.6;
+        gb.box(pw + 2.8, 3.6, pw + 2.8, X, y0 + 1.2, zz, D2);
+        gb.box(pw, ph, pw, X, py, zz, mix(mix(R3, D1, 0.45), D2, hsh(pi * 3.3 + sx) * 0.5), 0, 0, Math.atan(dcam(zz)) * 0.6);
+        const capY = py + ph / 2;
+        const capG = new THREE.CylinderGeometry(0.9, pw * 0.72, 8.2, 4, 1, false); capG.rotateY(Math.PI / 4); capG.translate(X, capY + 4.1, zz);
+        gb.addGeo(capG, mix(D1, D2, 0.35), [16 * UVS, 10 * UVS]);
+        if (end) {
+          const ball = new THREE.IcosahedronGeometry(4.6, 1); ball.translate(X, capY + 11.8, zz);
+          gb.addGeo(ball, mix(R1, P1, 0.4), [1.1, 1.1]);
+        }
+        for (const yy of [y0 + 39, y0 + 23, y0 + 6]) gm.rod(X + sx * 1.2, yy, zz, X + sx * 5.2, yy, zz, 1.55, 1.55, BLT, 6);
+      }
+      for (let pi = 0; pi < POST_Z.length - 1; pi++) {
+        const za = POST_Z[pi], zb = POST_Z[pi + 1], zm = (za + zb) / 2, len = zb - za + 2.4;
+        const sl = Math.atan((cam(zb) - cam(za)) / (zb - za));
+        const hb = hsh(pi * 2.7 + sx * 5);
+        gb.box(5.0, 4.4, len, X, cam(zm) + 43.4, zm, mix(R1, R2, hb * 0.7), 0, 0, sl);
+        gb.box(3.8, 3.4, zb - za - 2, X, cam(zm) + 24.5, zm, mix(R2, R3, hb * 0.6), 0, 0, sl);
+        gb.box(4.6, 4.2, zb - za - 1, X, cam(zm) + 6.8, zm, mix(R3, D1, hb * 0.5), 0, 0, sl);
+        gb.rod(X, cam(za) + 8.5, za + 2, X, cam(zb) + 23, zb - 2, 1.35, 1.35, mix(D1, D2, 0.3), 4);
+        gb.rod(X, cam(zb) + 8.5, zb - 2, X, cam(za) + 23, za + 2, 1.35, 1.35, mix(D1, D2, 0.45), 4);
+      }
+    }
+    kit.geoBridge = gb.build();
+    kit.geoBridgeMetal = gm.p.length ? gm.build() : null;
+    kit.geoBridgeStone = gs.build();
+  }
+  {
+    // 干草卷（v2.11.0 重制；matHay 秸秆贴图×顶点色）：鼓形草捆 + 端面螺旋卷纹（贴面草条绕心 + 卷心）+ 表面叠草条（贴面）
+    //   + 两道缠绳（紧贴草面 + 绳结 + 垂绳头）+ 地上散草
+    const gb = new GeoBuilder();
+    const S_L = [242, 214, 144], S_M = [224, 190, 118], S_D = [192, 156, 90], S_W = [250, 232, 172];
+    const R = 16.2, HL = 12.2, CY = R + 0.75, SEG = 20;
+    const surfR = (x) => R * (1 + 0.05 * (1 - (x / HL) * (x / HL)));
+    const body = new THREE.CylinderGeometry(R, R, HL * 2, SEG, 6, false);
+    body.rotateZ(Math.PI / 2);
+    {
+      const pa = body.attributes.position;
+      for (let i = 0; i < pa.count; i++) {
+        const x = pa.getX(i), yy = pa.getY(i), z = pa.getZ(i), a = Math.atan2(z, yy), ex = x / HL;
+        const bulge = 1 + 0.05 * (1 - ex * ex) + 0.02 * Math.sin(a * 5 + x * 0.5) + 0.014 * Math.sin(a * 2.4 - x * 0.7 + 1.3);
+        pa.setXYZ(i, x, yy * bulge, z * bulge);
+      }
+      body.computeVertexNormals();
+      body.translate(0, CY, 0);                 // ★ 主体按半径抬高（草捆底面贴地 y=0）
+      gb.addGeoFn(body, (x, y, z, nx, ny) => {
+        const h = _h3(x * 0.8, y * 1.4, z * 0.8);
+        let c = mix(mix(S_M, S_L, h), S_D, clamp(0.5 - ny, 0, 1) * 0.42);
+        if (h < 0.14) c = mix(c, S_D, 0.4);
+        return c;
+      }, [3.0, 1.2]);
+    }
+    for (const sx of [-1, 1]) {
+      const xb = sx * HL;
+      for (let k = 0; k < 22; k++) {
+        const ang = k * 0.62 + sx * 0.35, r = 1.6 + k * 0.62;
+        const h = _h3(k * 1.7 + sx, 0, 3.1);
+        const col = k % 3 === 0 ? mix(S_W, S_L, h) : k % 3 === 1 ? mix(S_L, S_M, h) : mix(S_M, S_D, h);
+        gb.box(0.9, 2.3, 3.2, xb + sx * 0.25, CY + Math.sin(ang) * r, Math.cos(ang) * r, col, 0, 0, Math.PI / 2 - ang);
+      }
+      const core = new THREE.CylinderGeometry(2.0, 2.4, 1.0, 10); core.rotateZ(Math.PI / 2); core.translate(xb + sx * 0.4, CY, 0);
+      gb.addGeoFn(core, (x, y, z) => mix(S_D, S_M, _h3(x, y, z)), [0.6, 0.3]);
+    }
+    // （v2.11.0 试过表面叠草条，贴面看像“钉在草捆上的木板”，去掉；草层感交给秸秆贴图 + 端面螺旋卷纹）
+
+    for (const rx of [-5.6, 5.6]) {
+      const rr = surfR(rx) + 0.15;
+      for (let q = 0; q < 14; q++) {
+        const a0 = q / 14 * TAU, a1 = (q + 1) / 14 * TAU;
+        gb.rod(rx, CY + Math.sin(a0) * rr, Math.cos(a0) * rr, rx, CY + Math.sin(a1) * rr, Math.cos(a1) * rr, 0.55, 0.55, q % 2 ? [136, 110, 72] : [118, 94, 60], 4);
+      }
+      gb.box(1.8, 1.6, 1.6, rx, CY + rr + 0.45, 0.3, [120, 96, 62]);
+      gb.rod(rx, CY + rr + 0.3, 1.0, rx + 1.0, CY + rr - 1.4, 5.2, 0.48, 0.4, [120, 96, 62], 4);
+    }
+    const wisps = [[4, 1.0, 16, 24, 24], [-10, 0.9, -17, -24, -22], [8, 0.9, -15, 22, -21], [-3, 1.0, 17, 6, 27]];
+    for (let i = 0; i < wisps.length; i++) {
+      const [x0, y0, z0, x1, z1] = wisps[i];
+      gb.rod(x0, y0, z0, x1, 1.3 + (i % 2) * 0.5, z1, 0.72, 0.3, i % 2 ? S_M : S_D, 4);
+    }
+    kit.geoHay = gb.build();
+  }
+  {
+    // 稻草人（v2.11.0 重制；matProp 顶点色）：木杆 + 斜撑横臂 + 粗布衬衫（圆躯干/领口/门襟纽扣/打补丁/绳腰带/破下摆）
+    //   + 袖筒与稻草手 + 稻草裙 + 麻布头（纽扣眼/缝线嘴/眉毛）+ 宽檐垂边草帽（红帽带/飘带）
+    const gb = new GeoBuilder();
+    const wood = [128, 96, 66], woodD = [102, 76, 52];
+    const S_L = [234, 204, 130], S_M = [212, 178, 106], S_D = [180, 146, 82];
+    const shirt = [186, 96, 78], shirtD = [152, 74, 60], shirtL = [204, 118, 96];
+    const burlap = [210, 180, 134], burlapD = [172, 140, 96];
+    const strawHat = [184, 152, 98], strawHatD = [142, 112, 70], band = [196, 84, 72];
+    gb.rod(0, 0, 0, 0, 86, 0, 2.3, 1.7, wood, 8);
+    gb.rod(-29, 61.5, 0, 29, 61.5, 0, 1.9, 1.9, wood, 7);
+    gb.rod(0, 53, 0, -9.5, 61.2, 0, 1.1, 1.1, woodD, 5);
+    gb.rod(0, 53, 0, 9.5, 61.2, 0, 1.1, 1.1, woodD, 5);
+    {
+      const g = new THREE.CylinderGeometry(9.6, 12.2, 27, 10, 3, true);
+      g.scale(1, 1, 0.56); g.translate(0, 48.6, 0);
+      gb.addGeoFn(g, (x, y, z, nx, ny) => {
+        const h = _h3(x * 0.5, y * 0.8, z * 0.5);
+        let c = mix(shirt, shirtD, clamp((0.46 - ny) * 1.4, 0, 1) * 0.5 + h * 0.25);
+        if (Math.abs(x) < 1.6) c = mix(c, shirtD, 0.35);
+        if (ny > 0.55) c = mix(c, shirtL, 0.35);
+        return c;
+      });
+    }
+    gb.box(7.4, 3.2, 6.6, 0, 62.4, 0, shirtD, 0, 0, 0);
+    for (let k = 0; k < 7; k++) {
+      const a = (k - 3) * 0.42, x = Math.sin(a) * 11.6, z = Math.cos(a) * 6.4;
+      gb.box(3.6, 5.6 + (k % 2) * 2.2, 1.3, x, 33.4 - (k % 2) * 1.2, z, k % 2 ? shirtD : shirt, 0.08 * (k - 3), 0, 0);
+    }
+    gb.box(6.6, 6.2, 1.2, -4.6, 49.6, 6.6, shirtL, 0.06, 0, 0.08);
+    for (const [dx, dy] of [[-2.7, 2.4], [2.7, 2.4], [-2.7, -2.4], [2.7, -2.4]]) gb.box(0.9, 0.9, 1.5, -4.6 + dx, 49.6 + dy, 6.8, [236, 220, 190]);
+    for (const yy of [55.4, 49.2, 43.0]) gb.cyl(0.9, 0.9, 0.8, 0, yy, 6.35, [224, 206, 170], 6);
+    {
+      const g = new THREE.CylinderGeometry(11.9, 12.1, 2.2, 12, 1, true); g.scale(1, 1, 0.56); g.translate(0, 41.6, 0);
+      gb.addGeoFn(g, () => [150, 124, 84]);
+      gb.box(2.6, 2.6, 1.8, 2.6, 41.4, 6.6, [132, 106, 70]);
+      gb.rod(2.8, 40.8, 6.8, 4.2, 31.0, 7.6, 0.75, 0.55, [132, 106, 70], 4);
+      gb.rod(2.2, 40.8, 6.9, 1.2, 32.4, 7.8, 0.7, 0.5, [124, 98, 64], 4);
+    }
+    for (const sx of [-1, 1]) {
+      gb.rod(sx * 9.0, 59.6, 0, sx * 27.0, 58.2, 0, 5.6, 7.4, shirt, 9);
+      gb.rod(sx * 26.4, 58.22, 0, sx * 29.6, 58.06, 0, 7.7, 7.9, shirtD, 9);
+      for (let q = 0; q < 7; q++) {
+        const dy = (q - 3) * 1.9 + (q % 2 ? 0.8 : -0.6), dz = (q % 3 - 1) * 3.4;
+        const len = 7.5 + (q % 3) * 2.2 + (sx > 0 ? 0.8 : 0);
+        gb.rod(sx * 29.0, 58.1 + dy * 0.35, dz * 0.4, sx * (29.0 + len), 58.0 + dy * 1.5, dz * 1.35, 1.35, 0.42, q % 3 === 0 ? S_L : q % 3 === 1 ? S_M : S_D, 4);
+      }
+      for (let q = 0; q < 3; q++) gb.rod(sx * 27.5, 56.4 - q * 1.0, (q - 1) * 3.2, sx * 30.5, 52.6 - q * 1.2, (q - 1) * 4.2, 0.9, 0.35, S_D, 4);
+    }
+    for (let q = 0; q < 14; q++) {
+      const a = q / 14 * TAU, rr = 10.2, zz = Math.cos(a) * rr * 0.58, xx = Math.sin(a) * rr;
+      const len = 9 + (q % 4) * 2.6;
+      gb.rod(xx, 34.0, zz, xx * 1.55, 34.0 - len, zz * 1.6, 1.55, 0.45, q % 3 === 0 ? S_L : q % 3 === 1 ? S_M : S_D, 4);
+    }
+    {
+      const g = new THREE.SphereGeometry(7.4, 12, 9); g.scale(1, 0.97, 0.96); g.translate(0, 75.2, 0);
+      gb.addGeoFn(g, (x, y, z, nx, ny) => {
+        const h = _h3(x * 0.7, y * 0.7, z * 0.7);
+        return mix(burlap, burlapD, clamp((0.35 - ny) * 1.1, 0, 1) * 0.55 + h * 0.22);
+      });
+    }
+    for (const sx of [-1, 1]) {
+      gb.cyl(1.5, 1.5, 1.1, sx * 3.0, 77.2, 6.35, [56, 44, 36], 8);                          // 纽扣眼（嵌入麻布面）
+      gb.cyl(0.55, 0.55, 1.3, sx * 3.0, 77.2, 6.5, [126, 108, 92], 6);                       // 扣眼亮点
+      gb.box(4.0, 0.75, 0.8, sx * 2.9, 79.7, 5.1, [112, 82, 56], sx * -0.24, 0, sx * 0.16);  // 眉毛（贴面）
+    }
+    gb.box(5.8, 0.8, 0.8, 0, 71.7, 6.35, [96, 66, 46]);
+    for (const dx of [-2.0, 0, 2.0]) gb.box(0.8, 2.2, 0.85, dx, 71.7, 6.35, [96, 66, 46], 0, 0, 0);
+    {
+      const prof = [[15.8, -1.3], [15.6, -0.5], [13.4, 0.9], [10.2, 2.4], [8.6, 4.4], [8.4, 7.6], [7.9, 10.8], [6.4, 12.5], [3.4, 13.3], [0.3, 13.4]].map(([x, y]) => new THREE.Vector2(x, y));
+      const g = new THREE.LatheGeometry(prof, 16);
+      g.translate(0, 83.2, 0);
+      gb.addGeoFn(g, (x, y, z, nx, ny) => {
+        const rr = Math.hypot(x, z), h = _h3(x * 0.6, y * 0.6, z * 0.6);
+        let c = mix(strawHat, strawHatD, clamp(0.55 - ny, 0, 1) * 0.65 + h * 0.3);
+        c = mix(c, S_L, clamp((rr - 10) / 6, 0, 1) * 0.35 * (0.4 + 0.6 * h));
+        if (ny < -0.1) c = mix(c, [104, 82, 54], 0.45);
+        return c;
+      });
+      const bnd = new THREE.CylinderGeometry(8.65, 8.8, 2.4, 16, 1, true); bnd.translate(0, 86.6, 0);
+      gb.addGeoFn(bnd, () => band);
+      gb.box(1.8, 7.4, 0.9, 7.0, 82.2, 3.6, band, 0.25, 0.4, 0.1);
+      gb.box(1.5, 5.6, 0.8, 8.2, 82.6, 1.6, [172, 70, 60], -0.35, 0.9, 0.15);
+    }
+    kit.geoScare = gb.build();
+  }
+  {
+    // 跨溪踏石（v2.11.0 重制；matStone 贴图 + 逐顶点着色）：9 块扁平卵石横跨溪面（本地 ±28，原点在溪面），大小/朝向/高矮各异；
+    //   顶面踩亮、贴水处湿暗、侧面带苔
+    const gb = new GeoBuilder();
+    const st = [[-27.5, -2.2, 10.6, 0.55], [-19.5, 3.0, 9.4, 1.15], [-11, -2.6, 8.6, 0.35], [-2.5, 2.4, 9.6, 1.0], [6, -2.4, 8.4, 0.5], [14, 2.6, 9.2, 1.25], [21.5, -2.0, 8.2, 0.45], [28, 1.6, 9.8, 0.9], [0.5, 0.6, 5.6, 0.7]];
+    for (let i = 0; i < st.length; i++) {
+      const [x, z, r, y0] = st[i];
+      const ry = r * (0.26 + 0.06 * _h3(i * 1.3, 0.2, 0.7));
+      const g = new THREE.IcosahedronGeometry(1, 2);
+      const pa = g.attributes.position;
+      for (let k = 0; k < pa.count; k++) {
+        const vx = pa.getX(k), vy = pa.getY(k), vz = pa.getZ(k);
+        const j = 0.84 + 0.3 * _h3(vx * 2.1 + i, vy * 2.1, vz * 2.1);
+        const flat = vy < 0 ? -Math.pow(-vy, 0.85) : vy;
+        pa.setXYZ(k, vx * r * j * 1.06, flat * ry, vz * r * 0.74 * j);
+      }
+      g.computeVertexNormals();
+      g.rotateY((i * 0.9) % 1.2); g.translate(x, y0 + ry * 0.15, z);
+      const tint = 0.92 + 0.14 * _h3(i * 3.1, 0.4, 0.9);
+      const mossK = 0.35 + 0.5 * _h3(i * 1.7 + 0.3, 2.2, 0.1);
+      gb.addGeoFn(g, (px, py, pz, nx, ny) => {
+        const h = _h3(px * 1.4 + i, py * 1.4, pz * 1.4);
+        let c = mix([168, 164, 152], [128, 124, 114], h);
+        c = [c[0] * tint, c[1] * tint, c[2] * tint];
+        c = mix(c, [214, 208, 196], Math.max(0, ny - 0.45) * 0.7 * (0.4 + 0.6 * h));
+        if (py < 0.4) c = mix(c, [78, 82, 76], clamp((0.4 - py) * 0.5, 0, 0.55));
+        const moss = clamp((_h3(px * 0.8 + i * 2, py * 0.5, pz * 0.8) - 0.4) * 2.4, 0, 1) * clamp(0.5 - ny, 0, 1) * mossK;
+        if (moss > 0.04) c = mix(c, [96, 122, 70], Math.min(0.55, moss));
+        return c;
+      }, [2.2, 2.2]);
+    }
+    kit.geoSteps = gb.build();
+  }
+  /* —— 指路牌：文字图集（5 个景致名 + 3 行木纹块）+ 牌面/木桩几何（共用 matSign，alphaTest 切圆角） —— */
+  {
+    const RH = 96, ROWS = FINGER_NAMES.length + 2, CW = 512, CHt = RH * ROWS;   // v2.12.0 起行数 = 景致名 + 2 行木纹（v2.13.0：11 名 + 2 = 13 行）
+    const c = document.createElement("canvas"); c.width = CW; c.height = CHt;
+    const g = c.getContext("2d");
+    const rrp = (x, y, w, h, r) => {
+      g.beginPath(); g.moveTo(x + r, y); g.lineTo(x + w - r, y); g.quadraticCurveTo(x + w, y, x + w, y + r);
+      g.lineTo(x + w, y + h - r); g.quadraticCurveTo(x + w, y + h, x + w - r, y + h); g.lineTo(x + r, y + h);
+      g.quadraticCurveTo(x, y + h, x, y + h - r); g.lineTo(x, y + r); g.quadraticCurveTo(x, y, x + r, y); g.closePath();
+    };
+    for (let r = 0; r < ROWS; r++) {
+      const y0 = r * RH;
+      if (r < FINGER_NAMES.length) {
+        g.save(); rrp(4, y0 + 6, CW - 8, RH - 12, 15); g.clip();
+        const gr = g.createLinearGradient(0, y0, 0, y0 + RH);
+        gr.addColorStop(0, "#dcb27c"); gr.addColorStop(0.55, "#cb9a62"); gr.addColorStop(1, "#ba8652");
+        g.fillStyle = gr; g.fillRect(0, y0, CW, RH);
+        for (let i = 0; i < 9; i++) {
+          const yy = y0 + 9 + i * 9.5 + (i % 2) * 2;
+          g.strokeStyle = i % 2 ? "rgba(110,74,44,.22)" : "rgba(255,238,204,.20)";
+          g.lineWidth = 1.5 + (i % 3) * 0.6; g.beginPath();
+          g.moveTo(0, yy); g.bezierCurveTo(170, yy + (i % 2 ? 5 : -5), 340, yy + (i % 2 ? -4 : 4), CW, yy + (i % 2 ? 2 : -2)); g.stroke();
+        }
+        g.restore();
+        g.lineWidth = 5; g.strokeStyle = "#6e4a2c"; rrp(4, y0 + 6, CW - 8, RH - 12, 15); g.stroke();
+        g.fillStyle = "#5a3c24";
+        for (const nx of [22, CW - 22]) { g.beginPath(); g.arc(nx, y0 + RH / 2, 5, 0, TAU); g.fill(); }
+        g.font = "700 46px 'Microsoft YaHei','PingFang SC','Noto Sans SC','Hiragino Sans GB',sans-serif";
+        g.textAlign = "center"; g.textBaseline = "middle";
+        g.fillStyle = "rgba(255,242,214,.38)"; g.fillText(FINGER_NAMES[r], CW / 2 + 2, y0 + RH / 2 + 4);
+        g.fillStyle = "#382414"; g.fillText(FINGER_NAMES[r], CW / 2, y0 + RH / 2 + 1);
+      } else {
+        const b = r === FINGER_NAMES.length ? [170, 134, 94] : [130, 102, 74];
+        g.fillStyle = "rgb(" + b[0] + "," + b[1] + "," + b[2] + ")"; g.fillRect(0, y0, CW, RH);
+        for (let i = 0; i < 7; i++) {
+          const yy = y0 + 11 + i * 12;
+          g.strokeStyle = i % 2 ? "rgba(80,54,32,.20)" : "rgba(255,238,206,.14)";
+          g.lineWidth = 2; g.beginPath(); g.moveTo(0, yy); g.bezierCurveTo(170, yy + 4, 340, yy - 4, CW, yy + 2); g.stroke();
+        }
+      }
+    }
+    const at = new THREE.CanvasTexture(c); at.colorSpace = THREE.SRGBColorSpace; at.anisotropy = 4;
+    kit.matSign = new THREE.MeshLambertMaterial({ map: at, alphaTest: 0.5 });
+    shadeFx(kit.matSign, "sign");
+    const cellV = (r) => [1 - (r + 1) / ROWS + 0.004, 1 - r / ROWS - 0.004];
+    // v2.10.2：桩 94→108、牌面上移到 2.5m / 2.07m（人眼 1.72m，不再横在眼前）；板长 60→50、箭头 8；
+    //   dir=0（直行）按站牌所在侧（side）往路外侧伸（右侧站牌 → 本地 -x），不再伸向路面；dir±1 仍为世界 ±x（湖畔/河 +x、溪谷 -x 不变）。
+    const makeFpGeo = (boards, side) => {
+      const pos = [], nor = [], uv = [], idx = [];
+      const vert = (p, nx, ny, nz, u, v) => { pos.push(p[0], p[1], p[2]); nor.push(nx, ny, nz); uv.push(u, v); return pos.length / 3 - 1; };
+      const quad = (a, b, c2, d2, nx, ny, nz, row, uA = 0.02, uB = 0.98) => {
+        const [v0, v1] = cellV(row);
+        const i0 = vert(a, nx, ny, nz, uA, v0), i1 = vert(b, nx, ny, nz, uB, v0), i2 = vert(c2, nx, ny, nz, uB, v1), i3 = vert(d2, nx, ny, nz, uA, v1);
+        idx.push(i0, i1, i2, i0, i2, i3);
+      };
+      const tri = (a, b, c2, nx, ny, nz, row) => {
+        const [v0, v1] = cellV(row), va = v0 + (v1 - v0) * 0.25, vb = v0 + (v1 - v0) * 0.75;
+        const i0 = vert(a, nx, ny, nz, 0.25, va), i1 = vert(b, nx, ny, nz, 0.75, va), i2 = vert(c2, nx, ny, nz, 0.5, vb);
+        idx.push(i0, i1, i2);
+      };
+      const PW = 2.6, PH = 108;
+      const WROW = FINGER_NAMES.length, DROW = FINGER_NAMES.length - 1;    // 木纹/深木行
+      quad([-PW, 0, PW], [PW, 0, PW], [PW, PH, PW], [-PW, PH, PW], 0, 0, 1, DROW, 0.08, 0.42);
+      quad([PW, 0, -PW], [-PW, 0, -PW], [-PW, PH, -PW], [PW, PH, -PW], 0, 0, -1, DROW, 0.08, 0.42);
+      quad([PW, 0, PW], [PW, 0, -PW], [PW, PH, -PW], [PW, PH, PW], 1, 0, 0, DROW, 0.08, 0.42);
+      quad([-PW, 0, -PW], [-PW, 0, PW], [-PW, PH, PW], [-PW, PH, -PW], -1, 0, 0, DROW, 0.08, 0.42);
+      quad([-PW, PH, PW], [PW, PH, PW], [PW, PH, -PW], [-PW, PH, -PW], 0, 1, 0, WROW, 0.08, 0.42);
+      const AP = [0, PH + 8, 0], HW = PW + 0.6;
+      tri([-HW, PH, HW], [HW, PH, HW], AP, 0, 0, 1, WROW);
+      tri([HW, PH, -HW], [-HW, PH, -HW], AP, 0, 0, -1, WROW);
+      tri([HW, PH, HW], [HW, PH, -HW], AP, 1, 0, 0, WROW);
+      tri([-HW, PH, -HW], [-HW, PH, HW], AP, -1, 0, 0, WROW);
+      boards.forEach(([row, dir], bi) => {
+        const yc = 96 - bi * 16.5, hh = 5.4, Z = 1.6, BL = 50;
+        let x0, x1;
+        if (dir < 0) { x0 = -PW - BL; x1 = -PW + 0.5; }
+        else if (dir > 0) { x0 = PW - 0.5; x1 = PW + BL; }
+        else if (side < 0) { x0 = -PW - BL + 4; x1 = -PW + 0.5; }     // 直行牌：往路外侧伸（站在路右侧 → 本地 -x）
+        else { x0 = PW - 0.5; x1 = PW + BL - 4; }
+        quad([x0, yc - hh, Z], [x1, yc - hh, Z], [x1, yc + hh, Z], [x0, yc + hh, Z], 0, 0, 1, row);
+        quad([x1, yc - hh, -Z], [x0, yc - hh, -Z], [x0, yc + hh, -Z], [x1, yc + hh, -Z], 0, 0, -1, row);
+        const ah = hh * 0.86, aw = 8;
+        if (dir > 0) {
+          tri([x1, yc - ah, Z], [x1 + aw, yc, Z], [x1, yc + ah, Z], 0, 0, 1, WROW);
+          tri([x1, yc - ah, -Z], [x1, yc + ah, -Z], [x1 + aw, yc, -Z], 0, 0, -1, WROW);
+        } else if (dir < 0) {
+          tri([x0, yc - ah, Z], [x0, yc + ah, Z], [x0 - aw, yc, Z], 0, 0, 1, WROW);
+          tri([x0, yc - ah, -Z], [x0 - aw, yc, -Z], [x0, yc + ah, -Z], 0, 0, -1, WROW);
+        } else {
+          const xe = x0 < 0 ? x0 : x1;      // 上箭头画在牌板外端
+          tri([xe - 4.6, yc + hh, Z], [xe + 4.6, yc + hh, Z], [xe, yc + hh + 8.5, Z], 0, 0, 1, WROW);
+          tri([xe + 4.6, yc + hh, -Z], [xe - 4.6, yc + hh, -Z], [xe, yc + hh + 8.5, -Z], 0, 0, -1, WROW);
+        }
+      });
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+      geo.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
+      geo.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+      geo.setIndex(idx); geo.computeBoundingSphere();
+      return geo;
+    };
+    kit.fpCache = new Map();
+    kit.cabinTrailCache = new Map();     // v2.10.2：木屋门前小路几何（按木屋 z + 区块原点缓存，同一区块高低模共用）
+    kit.fpGeoFor = (boards, side) => {
+      const sd = side < 0 ? -1 : 1;
+      const key = sd + "|" + boards.map((b) => b.join(":")).join("|");
+      let geo = kit.fpCache.get(key);
+      if (!geo) { geo = makeFpGeo(boards, sd); kit.fpCache.set(key, geo); }
+      return geo;
+    };
   }
   /* —— 小发现 —— */
   kit.pickGlowTex = radialTex(96, [[0, "rgba(255,244,196,.8)"], [0.45, "rgba(255,238,180,.28)"], [1, "rgba(255,236,170,0)"]]);
@@ -1138,6 +2001,25 @@ function grassTint(seed, dryChance, goldenChance) {
   return [t[0] * v, t[1] * v, t[2] * v];
 }
 
+/** 草色按地貌气候带微调（v2.9.0）：草甸偏暖黄、秋色林偏金褐、针叶林偏冷灰绿 */
+function biomeTint(c, z) {
+  const md = biomeMeadow(z), au = biomeAutumn(z), cf = biomeConifer(z);
+  const LA = landAt(z);
+  if (md <= 0.01 && au <= 0.01 && cf <= 0.01 && LA.gorge <= 0.01 && LA.alpine <= 0.01 && LA.basin <= 0.01 && LA.mesa <= 0.01 && LA.dune <= 0.01 && LA.gully <= 0.01) return c;
+  let r = c;
+  if (md > 0.01) r = mix(r, [255, 236, 166], md * 0.26);
+  if (au > 0.01) r = mix(r, [248, 214, 146], au * 0.28);
+  if (cf > 0.01) r = mix(r, [196, 206, 168], cf * 0.26);
+  // v2.12.0 地貌：宽谷草更嫩绿、高山草偏干黄褐、峡谷崖脚草偏灰黄
+  if (LA.basin > 0.01) r = mix(r, [222, 242, 176], LA.basin * 0.20);
+  if (LA.alpine > 0.01) r = mix(r, [224, 212, 168], LA.alpine * 0.24);
+  if (LA.gorge > 0.01) r = mix(r, [214, 196, 150], LA.gorge * 0.22);
+  if (LA.mesa > 0.01) r = mix(r, [236, 222, 164], LA.mesa * 0.18);
+  if (LA.dune > 0.01) r = mix(r, [248, 232, 176], LA.dune * 0.36);
+  if (LA.gully > 0.01) r = mix(r, [230, 204, 150], LA.gully * 0.30);
+  return r;
+}
+
 /** 临溪/陡坡一侧的木护栏：每块模块 = 起止木桩 + 上下两道横木（顺着路面走向与坡度），合并成 1 个顶点色网格。
  *  模块由 world.js `fenceModules()` 给出（落差够大才设、避开长椅/路灯/路牌/小发现留缺口）。 */
 function buildFenceGeo(mods, ox, oz) {
@@ -1186,6 +2068,91 @@ function buildFenceGeo(mods, ox, oz) {
     if (!m.next) { bolt(x1, m.z1, y1 + RAIL_Y1); bolt(x1, m.z1, y1 + RAIL_Y2); }
   }
   return { wood: wb.build(), metal: mb.p.length ? mb.build() : null };
+}
+
+/** 木屋门前小路（v2.10.2）：从路缘到木屋门口的一条土路（贴地三角带 + 零星踏石），matProp 顶点色（flatShading）。
+ *  中线由 world.js `cabinTrailAt(c,t)` 给出（微弯），横断面 3 列（左/中/右）各按 `terrainSurfH` 贴地并抬高 0.3~0.5；
+ *  路中踩得浅亮（暖土色）、路缘渐暗偏草绿、带低频深浅斑；每 0.16 段嵌一块扁平踏石（icosahedron 压扁）。
+ *  返回局部坐标（减 ox,oz）的 BufferGeometry，挂在区块 grp 下。 */
+function buildCabinTrail(o, ox, oz) {
+  const rnd = mulberry(((o.z * 7919 + 101) >>> 0));     // 固定种子：两处木屋各一条、每次重建一致
+  const N = 22, pos = [], col = [];
+  const C_MID = [192, 184, 164], C_MID2 = [172, 165, 146], C_MIDW = [150, 145, 128];   // 碎石/砾土床：浅暖灰
+  const C_EDGE = [136, 130, 108], C_EDGE2 = [122, 118, 96];
+  const halfW = (t) => (t < 0.05 ? 15 : 11.5 + 2.0 * Math.sin(t * Math.PI * 2.3 + 0.7));   // 路缘口略宽
+  const rows = [];
+  for (let i = 0; i <= N; i++) {
+    const t = i / N, a = cabinTrailAt(o, t), b = cabinTrailAt(o, t + 0.02), b0 = cabinTrailAt(o, t - 0.02);
+    let tx = b.x - b0.x, tz = b.z - b0.z; const tl = Math.hypot(tx, tz) || 1; tx /= tl; tz /= tl;
+    const nx = -tz, nz = tx;
+    const h1 = Math.abs(Math.sin(i * 12.9898 + o.z * 0.001) * 43758.5453) % 1;
+    const h2 = Math.abs(Math.sin(i * 7.233 + 1.7 + o.z * 0.002) * 24634.63) % 1;
+    const h3 = Math.abs(Math.sin(i * 3.71 + 2.9) * 18371.17) % 1;
+    const w = halfW(t);
+    const wL = w * (0.86 + 0.26 * h1), wR = w * (0.86 + 0.26 * h2);
+    const m1 = mix(C_MID, C_MID2, h3), m2 = h3 < 0.22 ? mix(m1, C_MIDW, 0.5) : m1;
+    const eL = mix(C_EDGE, C_EDGE2, h1), eR = mix(C_EDGE, C_EDGE2, h2);
+    const cols = [[-wL, eL, 0.34], [0, m2, 0.46], [wR, eR, 0.34]];
+    const row = [];
+    for (const [k, c, lift] of cols) {
+      const wx = a.x + nx * k, wz = a.z + nz * k;
+      row.push([wx - ox, terrainSurfH(wx, wz) + lift, wz - oz, colLin(c[0], c[1], c[2])]);
+    }
+    rows.push(row);
+  }
+  const tri = (p0, p1, p2) => { pos.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]); col.push(...p0[3], ...p1[3], ...p2[3]); };
+  for (let i = 0; i < N; i++) {
+    const A = rows[i], B = rows[i + 1];
+    for (let c = 0; c < 2; c++) {           // 左条带（L→M）与右条带（M→R）：逆时针朝上
+      tri(A[c], A[c + 1], B[c + 1]); tri(A[c], B[c + 1], B[c]);
+    }
+  }
+  // 石子：把压扁的 icosahedron 顶点变换后直接并进同一网格（非索引三角）
+  const putStone = (arr, cxw, czw, sx, sy, sz, yaw, c, lift) => {
+    const gy = terrainSurfH(cxw, czw) + lift;
+    const cy = Math.cos(yaw), sn = Math.sin(yaw), cc = colLin(c[0], c[1], c[2]);
+    for (let i = 0; i < arr.length; i += 9) {
+      const t3 = [];
+      for (let q = 0; q < 3; q++) {
+        const vx = arr[i + q * 3] * sx, vy = arr[i + q * 3 + 1] * sy, vz = arr[i + q * 3 + 2] * sz;
+        t3.push([cxw + vx * cy + vz * sn - ox, gy + vy, czw - vx * sn + vz * cy - oz, cc]);
+      }
+      tri(t3[0], t3[1], t3[2]);
+    }
+  };
+  // ① 小石子（v2.10.3 反馈：小路改成「小石子路」）：沿路 ~140 颗小卵石（icosa detail0，20 面；半径 1.1~3.4、压扁半埋）
+  const g0 = new THREE.IcosahedronGeometry(1, 0);
+  const sp0 = g0.attributes.position.array;
+  const pal = [[190, 184, 170], [172, 168, 156], [156, 152, 142], [202, 194, 176], [162, 154, 138], [142, 140, 132], [180, 170, 148]];
+  const NP = 140;
+  for (let k = 0; k < NP; k++) {
+    const t = 0.02 + (k + rnd()) / NP * 0.96;
+    const a = cabinTrailAt(o, t), w = halfW(t);
+    const lat = (rnd() * 2 - 1) * w * 0.88;
+    const r = 1.1 + Math.pow(rnd(), 1.5) * 2.3;
+    const base = pal[Math.floor(rnd() * pal.length)];
+    const c = mix(base, [118, 112, 98], rnd() * 0.22);
+    putStone(sp0, a.x, a.z + lat, r * (0.9 + 0.35 * rnd()), r * (0.42 + 0.22 * rnd()), r * (0.8 + 0.3 * rnd()), rnd() * TAU, c, 0.44);
+  }
+  g0.dispose();
+  // ② 稍大的扁平踏石 8 块（沿路错落、偏中线两侧 ±4 内，不排成一条直线；留出缝隙露出砾土与小石子）
+  const g1 = new THREE.IcosahedronGeometry(1, 1);
+  const sp1 = g1.attributes.position.array;
+  for (let k = 0; k < 8; k++) {
+    const t = 0.09 + (k + 0.4 * (rnd() - 0.5)) / 8 * 0.84;
+    const a = cabinTrailAt(o, t);
+    const lat = (rnd() * 2 - 1) * 4.0;
+    const sx = 5.2 + rnd() * 2.8, sz = 4.2 + rnd() * 2.4, sy = 1.5 + rnd() * 0.9;
+    const c = mix([178, 172, 158], [150, 144, 132], rnd());
+    putStone(sp1, a.x, a.z + lat, sx, sy, sz, rnd() * TAU, c, 0.55);
+  }
+  g1.dispose();
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+  return geo;
 }
 
 /* ------------------------------ 区块管理 ------------------------------ */
@@ -1237,6 +2204,8 @@ export class Vegetation {
     const ox = cx * VEG, oz = cz * VEG;
     const grp = new THREE.Group(); grp.position.set(ox, 0, oz);
     const trunks = [], birches = [], canopies = [], conifers = [], bushes = [], tufts = [], blooms = [], stems = [], petals = [], centers = [], reeds = [], ferns = [], rocks = [], aos = [];
+    const logs = [], stumps = [], cairns = [], birdhouses = [], milestones = [];   // 布景小物件（v2.9.2，仅高模近景区块）
+    const haybales = [], scarecrows = [];   // 草甸田园（v2.10.0，仅高模近景区块）
     const picks = [];
 
     // 树冠投影（给草/蕨/花做“向阳 / 树荫”分布与色调）：收本区块及外圈一格的树。
@@ -1262,7 +2231,8 @@ export class Vegetation {
     for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
       const cell = getGenChunk(cx * 2 + i, cz * 2 + j);
       for (const o of cell.objs) {
-        if (!hi && (o.t === "tuft" || o.t === "flower" || o.t === "sapling" || o.t === "fern")) continue;
+        if (!hi && (o.t === "tuft" || o.t === "flower" || o.t === "sapling" || o.t === "fern"
+          || o.t === "log" || o.t === "stump" || o.t === "cairn" || o.t === "birdhouse" || o.t === "milestone")) continue;
         if (far && (o.t === "pick" || o.t === "reed" || o.t === "rock")) continue;   // 远景雾里看不见的小件
         const lx = o.x - ox, lz = o.z - oz;
         // 用与地形网格一致的插值高度：远离道路的列间距很大，直接 groundH 会让坡上的植被浮空/陷地
@@ -1272,9 +2242,14 @@ export class Vegetation {
           case "tree": {
             const h = o.h, r = o.r;
             if (hi) aos.push(groundDecal(o.x, o.z, lx, lz, r * 1.7, gy, 1.25));
-            // 三种树形（分布/尺寸仍由 seed 决定，不改）：白桦（细高、浅干）/ 针叶冷杉 / 阔叶。
-            // 颜色改由「树龄 + 树况」各自决定（见 broadleafColors / birchColors / coniferColors）
-            const species = seed < 0.15 ? 0 : seed > 0.72 ? 1 : 2;
+            // 三种树形：白桦（细高、浅干）/ 针叶冷杉 / 阔叶。
+            // v2.9.0：树种比例随地貌气候带变化（针叶林段针叶比例高、秋色林/河岸段白桦多、草甸树稀），
+            // 并用 biomeAutumn 抬整片林的「换叶/金黄」树况 → 秋色林一眼能看出来；在混交林段与原比例基本一致。
+            const bmd = biomeMeadow(o.z), bau = biomeAutumn(o.z), bcf = biomeConifer(o.z), brn = riverNear(o.z);
+            const pCon = clamp(0.28 + 0.50 * bcf - 0.18 * bau - 0.12 * bmd, 0.04, 0.86);
+            const pBirch = clamp(0.15 + 0.12 * bau - 0.06 * bcf + 0.10 * brn, 0.03, 0.34);
+            const species = seed < pBirch ? 0 : seed > 1 - pCon ? 1 : 2;
+            const stand = Math.min(1, standAt(o.x, o.z) + 0.55 * bau);
             if (species === 1) {
               // 树干往上伸长一点点（v2.7.0 起；v2.8.1 校正长度）：原来只到 0.58h，低模三层伞裙之间的缝里露出天空、上层树冠像悬空。
               // 只需高过顶层伞裙底缘（低模 0.59h、高模 0.66h）就能遮住层间缝并藏进顶层锥体内部；0.84h 伸过头了——
@@ -1289,7 +2264,7 @@ export class Vegetation {
               const w = clamp(r * 0.060, 1.5, 5.2), th = h * 0.72;   // 白桦细高：树干比阔叶细一半
               birches.push({ x: lx, y: gy, z: lz, sx: w, sy: th, sz: w, ry: seed * 3, c: jit([255, 250, 238], seed, 0.08) });
               const dk = 0.88 + seed * 0.2, zj = (seed - 0.5) * r * 0.28;
-              const bc = birchColors(seed, standAt(o.x, o.z));
+              const bc = birchColors(seed, stand);
               const c1 = bc.c1, c2 = bc.c2, c3 = bc.c3;
               if (hi) canopies.push(
                 { x: lx, y: gy + h * 0.82, z: lz + zj * 0.30, sx: r * 0.55 * dk, sy: r * 0.70 * dk, sz: r * 0.52 * dk, ry: seed * 6, c: c1 },
@@ -1305,7 +2280,7 @@ export class Vegetation {
               const w = clamp(r * 0.15, 3, 20), th = Math.max(h * 0.3, h * 0.66 - r * 0.45);
               const cy = h * 0.66, ry = r * 0.86;
               trunks.push({ x: lx, y: gy, z: lz, sx: w * 0.62, sy: th, sz: w * 0.62, ry: seed * 3, c: jit(mix(C_TRUNK, [114, 88, 66], h01(seed, 7)), seed, 0.16) });
-              const lc = broadleafColors(seed, h, r, standAt(o.x, o.z));
+              const lc = broadleafColors(seed, h, r, stand);
               const dk = (0.9 + seed * 0.2) * lc.shrink, zj = (seed - 0.5) * r * 0.34;
               if (hi) canopies.push(
                 { x: lx - w * 0.2, y: gy + cy + ry * 0.18, z: lz + zj, sx: r * 0.70 * dk, sy: ry * 0.75 * dk, sz: r * 0.67 * dk, ry: seed * 6, c: lc.c1 },
@@ -1322,7 +2297,7 @@ export class Vegetation {
           }
           case "bush": {
             const r = 26 * o.s;
-            const bc = bushColors(seed, standAt(o.x, o.z));
+            const bc = bushColors(seed, Math.min(1, standAt(o.x, o.z) + 0.35 * biomeAutumn(o.z)));
             const c1 = bc.c1, c2 = bc.c2, c3 = bc.c3;
             if (hi) {
               aos.push(groundDecal(o.x, o.z, lx, lz, r * 2.0, gy, 1.25));
@@ -1362,7 +2337,7 @@ export class Vegetation {
             const sh = inShade(o.x, o.z);
             if (sh && h01(seed, 61) > 0.36) break;
             const k = 0.7 + o.s * 0.8;
-            tufts.push({ x: lx, y: gy, z: lz, sx: 15, sy: 15 * k, sz: 15, ry: seed * TAU, c: jit(shadeMix(grassTint(seed, 0.10, 0.08), sh), seed, 0.14) });
+            tufts.push({ x: lx, y: gy, z: lz, sx: 15, sy: 15 * k, sz: 15, ry: seed * TAU, c: jit(shadeMix(biomeTint(grassTint(seed, 0.10, 0.08), o.z), sh), seed, 0.14) });
             break;
           }
           case "flower": {
@@ -1395,6 +2370,108 @@ export class Vegetation {
             let rc = jit(C_ROCK, seed, 0.16);
             if (seed > 0.42) rc = mix(rc, [104, 132, 100], 0.42 * (seed - 0.42) / 0.58);   // 部分石头带苔绿
             rocks.push({ x: lx, y: gy + r * 0.26, z: lz, sx: r, sy: r * 0.72, sz: r * 0.86, ry: seed * TAU, rx: (seed - 0.5) * 0.3, c: rc });
+            break;
+          }
+          case "log": {
+            if (!hi) break;
+            const sc = o.s || 1;
+            logs.push({ x: lx, y: gy + 0.4, z: lz, sx: sc, sy: sc, sz: sc, ry: seed * TAU, c: jit([255, 249, 238], seed, 0.12) });
+            break;
+          }
+          case "stump": {
+            if (!hi) break;
+            const sc = o.s || 1;
+            stumps.push({ x: lx, y: gy - 0.4, z: lz, sx: sc, sy: sc, sz: sc, ry: seed * TAU, c: jit([255, 250, 240], seed, 0.12) });
+            break;
+          }
+          case "cairn": {
+            if (!hi) break;
+            const sc = o.s || 1;
+            cairns.push({ x: lx, y: gy - 0.3, z: lz, sx: sc, sy: sc, sz: sc, ry: seed * TAU, c: jit([255, 252, 246], seed, 0.10) });
+            break;
+          }
+          case "birdhouse": {
+            if (!hi) break;
+            const sc = o.s || 1;
+            birdhouses.push({ x: lx, y: gy - 0.5, z: lz, sx: sc, sy: sc, sz: sc, ry: seed * TAU, rx: (seed - 0.5) * 0.05, rz: (h01(seed, 71) - 0.5) * 0.05, c: jit([255, 250, 242], seed, 0.10) });
+            break;
+          }
+          case "milestone": {
+            if (!hi) break;
+            milestones.push({ x: lx, y: gy - 0.6, z: lz, sx: 1, sy: 1, sz: 1, ry: -o.side * Math.PI / 2 + (seed - 0.5) * 0.12, rz: (seed - 0.5) * 0.035, c: [255, 252, 244] });
+            break;
+          }
+          /* —— v2.10.0 沿途地标 / 小景 —— */
+          case "haybale": {
+            if (!hi) break;
+            const sc = o.s || 1;
+            haybales.push({ x: lx, y: gy - 0.4, z: lz, sx: sc, sy: sc, sz: sc, ry: seed * TAU, c: jit([255, 250, 236], seed, 0.10) });
+            break;
+          }
+          case "scarecrow": {
+            if (!hi) break;
+            const sc = o.s || 1;
+            // 稻草人背对公路、面朝草场深处（不再盯着路面），再加一点随机偏转（±37°，始终背向路）
+            // ★ 本地正面朝 +z：绕 Y 转 ry 后正面 = (sin ry, 0, cos ry)；sd=+1（在路右侧）要朝 +x → ry=+π/2
+            const fsd = o.x >= pathX(o.z) ? 1 : -1;
+            scarecrows.push({ x: lx, y: gy - 0.4, z: lz, sx: sc, sy: sc, sz: sc, ry: fsd * Math.PI / 2 + (seed - 0.5) * 1.3, c: [255, 251, 242] });
+            break;
+          }
+          case "picnic": {
+            if (!hi) break;
+            const m = new THREE.Mesh(K.geoPicnic, K.matWood);
+            m.position.set(lx, gy - 0.2, lz); m.rotation.y = o.a || 0; m.castShadow = true; m.receiveShadow = true;
+            grp.add(m);
+            break;
+          }
+          case "fingerpost": {
+            if (!hi) break;
+            // v2.10.2：牌面顺路横置（垂直于路面走向，不再垂直路面「横在路上」）；几何按侧别决定直行牌往哪边伸
+            const m = new THREE.Mesh(K.fpGeoFor(o.boards || [], o.side), K.matSign);
+            const tx = (pathX(o.z + 24) - pathX(o.z - 24)) / 48;      // 路面走向 dx/dz
+            m.position.set(lx, gy - 1.4, lz); m.rotation.y = Math.atan(tx) + (seed - 0.5) * 0.14;
+            grp.add(m);
+            break;
+          }
+          case "cabin": {
+            const m = new THREE.Mesh(K.geoCabin, K.matWood);
+            m.position.set(lx, gy - 3.5, lz); m.rotation.y = o.a || 0; m.castShadow = true; m.receiveShadow = true;   // 基座底 = gy-28（盖住坡地起伏），石基露出 ~0.3m
+            grp.add(m);
+            // v2.10.2：门前小路（路缘 → 门口的土路 + 踏石，贴地形；同一区块两种 LOD 共用一份缓存几何）
+            const tk = o.z + ":" + ox + ":" + oz;
+            let tg = K.cabinTrailCache.get(tk);
+            if (!tg) { tg = buildCabinTrail(o, ox, oz); K.cabinTrailCache.set(tk, tg); }
+            const tm = new THREE.Mesh(tg, K.matProp);
+            tm.receiveShadow = true;
+            grp.add(tm);
+            break;
+          }
+          case "pier": {
+            const m = new THREE.Mesh(K.geoPier, K.matWood);
+            m.position.set(lx, riverSurf(o.z) + 9, lz); m.castShadow = true; m.receiveShadow = true;
+            grp.add(m);
+            break;
+          }
+          case "bridge": {
+            // 木桥跨冲沟（v2.13.1）：位置 = 桥位路中线；高度基准 = 桥中心路面高 o.y（几何本地 y=0）；朝路面走向摆
+            const ry = Math.atan((pathX(o.z + 40) - pathX(o.z - 40)) / 80);
+            const mw = new THREE.Mesh(K.geoBridge, K.matWood);
+            mw.position.set(lx, o.y, lz); mw.rotation.y = ry; mw.castShadow = true; mw.receiveShadow = true;
+            grp.add(mw);
+            const ms = new THREE.Mesh(K.geoBridgeStone, K.matStone);
+            ms.position.set(lx, o.y, lz); ms.rotation.y = ry; ms.castShadow = true; ms.receiveShadow = true;
+            grp.add(ms);
+            if (K.geoBridgeMetal) {
+              const mm = new THREE.Mesh(K.geoBridgeMetal, K.matMetal);
+              mm.position.set(lx, o.y, lz); mm.rotation.y = ry;
+              grp.add(mm);
+            }
+            break;
+          }
+          case "steps": {
+            const m = new THREE.Mesh(K.geoSteps, K.matStone);
+            m.position.set(lx, creekSurf(o.z) + 1.1, lz); m.castShadow = true; m.receiveShadow = true;
+            grp.add(m);
             break;
           }
           case "lamp": {
@@ -1523,6 +2600,7 @@ export class Vegetation {
           if (!keep) continue;
           const zz = zw + (t5 - 0.5) * 8;
           const xw = pathX(zz) + sd * (HALF + 1.0 + t * t * 15);
+          if (cabinTrailDist(xw, zz) < 14) continue;    // v2.10.2/3：别长在木屋门前石子路上
           const gy = terrainSurfH(xw, zz);
           const k = 0.45 + t2 * 0.8;    // 比通用草簇矮一些、高低错落
           tufts.push({
@@ -1546,6 +2624,58 @@ export class Vegetation {
           fn.castShadow = true; fn.receiveShadow = true;
           grp.add(fn);
         }
+      }
+    }
+
+    // 牧场木栅栏（v2.10.0）：草甸段干燥一侧、沿路（距路中线 116）一道矮木栏——细木桩 + 上下两道横木（风化浅木色）。
+    // 与主护栏（临溪/陡坡侧、距路 60）分开：这里围的是牧场/草甸。逐 12 单位采样，side 变化处自然断开；
+    // 跨区块边界时末段横木伸到区块边界，由下一块的起始桩接上（横栏连续）。
+    if (!far) {
+      const fg = new GeoBuilder();
+      const P_OFF = HALF + 60, STEP = 12;
+      const woodCols = [[190, 174, 150], [178, 154, 124], [172, 162, 142]];
+      let prev = null, fpN = 0;
+      // ★ v2.10.1 修复「栅栏悬空」：栅栏网格挂在 grp（position = (ox, 0, oz)）下，几何必须写区块局部坐标（x-ox, z-oz）。
+      //   之前直接把世界坐标写进几何 → 整体再偏 (ox, oz)，被搬到 (2ox, 2oz) 的坡上（y 还是原地高度）→ 半空里一条「桥」。
+      const addPost = (z, sd) => {
+        const x = pathX(z) + sd * P_OFF, y = terrainSurfH(x, z);
+        const lx = x - ox, lz = z - oz;
+        const hsh = Math.abs(Math.sin(z * 0.137) * 9187.31) % 1;
+        const col = mix(woodCols[fpN % 3], [150, 134, 112], hsh * 0.35);
+        fg.box(3.0, 38, 3.0, lx, y + 15.0, lz, col, (hsh - 0.5) * 0.05, 0, (hsh - 0.5) * 0.04);   // 桩脚埋地 4（坡地不露底）
+        fg.box(3.8, 2.0, 3.8, lx, y + 33.8, lz, mix(col, [122, 106, 88], 0.25));
+        fpN++;
+        return { x, y, z, sd };
+      };
+      const addRail = (a, b, sd) => {
+        const dx = b.x - a.x, dz = b.z - a.z, len = Math.hypot(dx, dz);
+        if (len < 1 || len > 40) return;
+        const yaw = Math.atan2(dx, dz), mx = (a.x + b.x) / 2 - ox, mz = (a.z + b.z) / 2 - oz;
+        for (const [ry, th, hh] of [[25.5, 4.6, 2.0], [13.0, 4.2, 1.8]]) {
+          const ya = a.y + ry, yb = b.y + ry, my = (ya + yb) / 2, pitch = -Math.atan2(yb - ya, len);
+          const col = mix(woodCols[(fpN + (ry > 20 ? 0 : 1)) % 3], [156, 140, 118], 0.28);
+          fg.box(th, hh, len + 1.6, mx, my, mz, col, 0, yaw, pitch);
+        }
+      };
+      let lastSide = 0;
+      for (let z = oz; z < oz + VEG; z += STEP) {
+        const sd0 = pastureSideAt(z);
+        const sd = sd0 > 0 && !pastureGapAt(z, sd0) ? sd0 : 0;   // v2.10.1：野餐桌处留缺口（能走进牧场）
+        if (sd > 0) {
+          const cur = addPost(z, sd);
+          if (prev && prev.sd === sd) addRail(prev, cur, sd);
+          prev = cur; lastSide = sd;
+        } else { prev = null; lastSide = 0; }
+      }
+      if (prev && lastSide > 0 && pastureSideAt(oz + VEG) === prev.sd && pastureSideAt(oz + VEG + 1) === prev.sd &&
+          !pastureGapAt(oz + VEG, prev.sd) && !pastureGapAt(oz + VEG + 1, prev.sd)) {
+        const xe = pathX(oz + VEG) + prev.sd * P_OFF, ye = terrainSurfH(xe, oz + VEG);
+        addRail(prev, { x: xe, y: ye, z: oz + VEG, sd: prev.sd }, prev.sd);
+      }
+      if (fg.p.length) {
+        const pm = new THREE.Mesh(fg.build(), K.matWood);
+        pm.castShadow = true; pm.receiveShadow = true;
+        grp.add(pm);
       }
     }
 
@@ -1574,6 +2704,16 @@ export class Vegetation {
     add(K.geoReed, K.matReed, reeds, true);
     if (hi) add(K.geoFern, K.matFern, ferns, false, true);
     add(G.geoRock, K.matRock, rocks, hi);
+    // 布景小物件（v2.9.2）：每类一个 InstancedMesh，空列表不建网格；低模/远景块列表为空 → 只在近处出现
+    if (hi) {
+      add(K.geoLog, K.matBarkVC, logs, true);
+      add(K.geoStump, K.matBarkVC, stumps, true);
+      add(K.geoCairn, K.matStone, cairns, true);
+      add(K.geoBirdhouse, K.matWood, birdhouses, true);
+      add(K.geoMile, K.matStone, milestones, true);
+      add(K.geoHay, K.matHay, haybales, true);
+      add(K.geoScare, K.matProp, scarecrows, true);
+    }
 
     this.group.add(grp);
     const obj = { cx, cz, group: grp, picks, inst, hi, micro, microOn: undefined };
@@ -1599,15 +2739,19 @@ export class Vegetation {
       const h1 = dg(), h2 = dg(), h3 = dg(), h4 = dg(), h5 = dg(), h6 = dg();
       const off = Math.abs(x - pathX(z));
       if (off < HALF + 4.2) continue;                          // 路面/路肩硬边不长
-      const cd = Math.abs(x - creekX(z)) - CREEK_HALF;          // 离小溪水线距离（<0 在水里）
-      if (cd < 3.5) continue;
+      if (cabinTrailDist(x, z) < 15) continue;                 // v2.10.2/3：木屋门前石子路上不长密草（路缘 → 门口，路半宽 ~12）
+      const cn = creekNear(z), rn = riverNear(z);
+      const cd = Math.abs(x - creekX(z)) - CREEK_HALF * cn;     // 离小溪实际水线距离（水面随权重收窄）
+      if (cd < 3.5 && cn > 0.03) continue;                     // 溪谷段内的水面不长草（溪谷退场时没有水）
       const zd0 = zoneAt2(x, z);
-      const rip = Math.exp(-Math.max(0, cd) / 85);              // 溪岸湿润增益
+      const rip = cn * Math.exp(-Math.max(0, cd) / 85);         // 溪岸湿润增益（只在溪谷段）
+      const rrip = rn > 0.03 ? rn * Math.exp(-Math.max(0, Math.abs(x - riverX(z)) - riverHalf(z) * rn) / 90) : 0;   // 河岸湿生带
+      const bmd = biomeMeadow(z), bau = biomeAutumn(z), bcf = biomeConifer(z);
       const verge = Math.exp(-(off - HALF - 4.2) / 48);         // 路肩草带增益（路沿外 ~1.3m 内最强）
       const patch = 0.5 + 0.5 * (0.62 * Math.sin(x * 0.019 + z * 0.015 + kx) + 0.38 * Math.sin(x * 0.047 - z * 0.039 + 1.7));
       let dens = clamp(1.10 - zd0 * 0.52, 0.34, 1.0);
       dens *= 0.60 + 0.72 * patch * patch;                      // 两档起伏：厚处连着厚、薄处透地面
-      dens *= 1 + 0.65 * rip + 0.35 * verge;
+      dens *= (1 + 0.65 * rip + 0.55 * rrip + 0.35 * verge) * (1 + 0.24 * bmd - 0.28 * bcf);   // 草甸更密、针叶林下稀
       // 先按「无树荫」密度淘汰：inWater / inShade / 取高度 都放到 h1 通过之后（被淘汰的格子直接跳过）
       if (h1 > Math.min(1, dens)) continue;
       if (inWater(x, z, 4.5)) continue;
@@ -1615,11 +2759,16 @@ export class Vegetation {
       if (sh) dens *= 0.42;                                     // 树冠下稀（草要阳光）
       if (sh && h1 > Math.min(1, dens)) continue;
       const gy = surf(x, z);
-      const tall = (1 + 0.42 * rip + 0.30 * verge) * (sh ? 0.84 : 1) * (0.86 + 0.30 * Math.sin(x * 0.013 + z * 0.015 + 1.1));
+      // v2.12.0：陡壁（崖面/山体陡坡，坡度 > ~0.58）上不长密草 —— 岩壁只剩裸岩与苔色
+      { const sx = surf(x + 7, z) - surf(x - 7, z), sz = surf(x, z + 7) - surf(x, z - 7); if (sx * sx + sz * sz > 132) continue; }   // 坡 > 0.82
+      const tall = (1 + 0.42 * rip + 0.36 * rrip + 0.30 * verge) * (sh ? 0.84 : 1) * (0.86 + 0.30 * Math.sin(x * 0.013 + z * 0.015 + 1.1));
       const sy = (6.5 + h2 * 7.0 + h3 * 2.5) * tall;   // 细叶小草：15~45cm
       // 色调：常规青/嫩/枯由 grassTint 决定；再按低频「向阳暖带」把整片草毯染出金黄/暖黄绿的渐变
       const warm = clamp(0.6 * Math.sin(x * 0.009 + z * 0.011 + 2.1) + 0.4 * Math.sin(x * 0.023 - z * 0.017 + 0.4), 0, 1);
-      const tint = mix(grassTint(h4, 0.06, 0.08), [252, 224, 146], warm * 0.40);
+      let tint = mix(grassTint(h4, 0.06, 0.08), [252, 224, 146], warm * 0.40);
+      if (bmd > 0.01) tint = mix(tint, [255, 236, 160], bmd * 0.30);     // 草甸：暖黄绿、高草
+      if (bau > 0.01) tint = mix(tint, [248, 210, 138], bau * 0.32);     // 秋色林：金褐草
+      if (bcf > 0.01) tint = mix(tint, [190, 202, 160], bcf * 0.30);     // 针叶林下：冷灰绿
       dense.push({
         x: x - ox, y: gy, z: z - oz, sx: sy, sy, sz: sy,   // 统一比例：细长叶片不变形
         ry: h5 * TAU, c: jit(shadeMix(tint, sh), h6, 0.15)
