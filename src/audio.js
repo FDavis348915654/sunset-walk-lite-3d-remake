@@ -44,7 +44,11 @@ export function createAudio() {
       };
       A.creekBed = mkBed("bandpass", 760, 0.6, 0.33);
       A.lakeBed = mkBed("lowpass", 420, 0.45, 0.14);
-    } catch (e) { A.ctx = null; A.creekBed = A.lakeBed = null; }
+      // v2.14.0 彩蛋声景：飞瀑（低频水帘轰鸣 + 中高频水花，两路噪声音量缓慢起伏）、回声洞（很低的洞穴空气声）
+      A.fallLo = mkBed("lowpass", 340, 0.55, 0.72);
+      A.fallHi = mkBed("bandpass", 1150, 0.7, 1.35);
+      A.caveBed = mkBed("lowpass", 130, 0.8, 0.09);
+    } catch (e) { A.ctx = null; A.creekBed = A.lakeBed = A.fallLo = A.fallHi = A.caveBed = null; }
   };
   /* 声景随位置更新（main.js 每帧算好 env：creek/lake 0..1 贴近水面的强度，forest/meadow 0..1 林相权重）。
      增益用 setTargetAtTime 平滑（~0.35s 常数）→ 走近溪边水声渐渐起来、离开又慢慢退远。 */
@@ -57,6 +61,19 @@ export function createAudio() {
       A.creekBed.modG.gain.setTargetAtTime((e.creek || 0) * 0.020, now, 0.35);
       A.lakeBed.g.gain.setTargetAtTime((e.lake || 0) * 0.095, now, 0.5);
       A.lakeBed.modG.gain.setTargetAtTime((e.lake || 0) * 0.034, now, 0.5);
+      // 彩蛋声景（v2.14.0）：瀑布的双层水声 / 洞穴的低频空气声
+      if (A.fallLo) {
+        const f = (e.fall || 0);
+        A.fallLo.g.gain.setTargetAtTime(f * 0.16, now, 0.4);
+        A.fallLo.modG.gain.setTargetAtTime(f * 0.045, now, 0.5);
+        A.fallHi.g.gain.setTargetAtTime(f * 0.040, now, 0.4);
+        A.fallHi.modG.gain.setTargetAtTime(f * 0.018, now, 0.6);
+      }
+      if (A.caveBed) {
+        const cv = (e.cave || 0) * (e.cave || 0);
+        A.caveBed.g.gain.setTargetAtTime(cv * 0.13, now, 0.6);
+        A.caveBed.modG.gain.setTargetAtTime(cv * 0.035, now, 0.8);
+      }
     } catch (e) {}
   };
   A.resume = function () { if (A.ctx && A.ctx.state === "suspended") A.ctx.resume(); };
@@ -153,6 +170,11 @@ export function createAudio() {
   // 脚步音量调小一档（原 0.07/0.045 比风声/音乐突出太多，约 -9dB），时长与滤波略收柔一点
   A.sfxStep = function (onRoad) { noise(0.062, onRoad ? 0.024 : 0.016, onRoad ? 820 : 320); };
   A.sfxPick = function () { tone(680, 0.16, "triangle", 0.09); tone(920, 0.2, "triangle", 0.08, 0, 0.09); tone(1360, 0.28, "sine", 0.045, 0, 0.18); };
+  // 发现隐藏彩蛋（v2.14.0）：一串上行的五声音阶铃音，比拾取更空灵、带一点回声
+  A.sfxEgg = function () {
+    [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => { tone(f, 0.42, "sine", 0.07 - i * 0.008, 0, i * 0.11); tone(f * 2, 0.3, "sine", 0.02, 0, i * 0.11 + 0.04); });
+    tone(1567.98, 0.8, "sine", 0.032, 0, 0.46);
+  };
   A.sfxRest = function () { tone(392, 0.5, "sine", 0.05); tone(587, 0.6, "sine", 0.035, 0, 0.2); };
   A.sfxChirp = function () { tone(1500, 0.09, "sine", 0.03, 2300); tone(1900, 0.08, "sine", 0.024, 1500, 0.12); };
   A.sfxBirds = function (v) {

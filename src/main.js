@@ -11,13 +11,14 @@ import { createAudio } from "./audio.js";
 import { createNet, EMOTES } from "./net.js";
 import { PostFX } from "./post.js";
 import { EnvReflect } from "./reflect.js";
+import { Wonders } from "./wonders.js";   // v2.14.0 彩蛋：飞瀑 / 回声洞
 
 /* 启动计时探针（加载速度分析用）：__walk.boot() 可查各阶段耗时 */
 const BOOT = { t0: performance.now(), marks: [], firstFrame: 0, frames: 0 };
 const mark = (n) => { BOOT.marks.push([n, +(performance.now() - BOOT.t0).toFixed(1)]); };
 mark("module");
 const $ = (id) => document.getElementById(id);
-const VER = "v2.13.0";
+const VER = "v2.14.0";
 const { clamp, lerp, TAU } = W;
 const TOUCH = matchMedia("(pointer:coarse)").matches || "ontouchstart" in window;
 if (TOUCH) document.body.classList.add("touch");
@@ -79,6 +80,7 @@ addEventListener("resize", resize);
 
 /* ------------------------------ 世界系统 ------------------------------ */
 const picked = new Set();
+const eggsFound = new Set();   // v2.14.0 彩蛋景点（"wf" 飞瀑 / "cv" 回声洞）
 let found = {};
 let settings = { muted: false, paused: false, topView: false };
 try { const st = JSON.parse(localStorage.getItem("sunset_set") || "{}") || {}; settings = { muted: !!st.muted, paused: !!st.paused, topView: !!st.topView }; } catch (e) {}
@@ -86,11 +88,13 @@ let distTotal = 0, steps = 0;
 try { const s = JSON.parse(localStorage.getItem("sunset_stat") || "{}"); distTotal = s.dist || 0; steps = s.steps || 0; } catch (e) {}
 try { found = JSON.parse(localStorage.getItem("sunset_find") || "{}") || {}; } catch (e) { found = {}; }
 try { (JSON.parse(localStorage.getItem("sunset_pick") || "[]") || []).forEach((id) => picked.add(id)); } catch (e) {}
+try { (JSON.parse(localStorage.getItem("sunset_eggs") || "[]") || []).forEach((id) => eggsFound.add(id)); } catch (e) {}
 function save() {
   try {
     localStorage.setItem("sunset_stat", JSON.stringify({ dist: Math.round(distTotal), steps: Math.floor(steps) }));
     localStorage.setItem("sunset_find", JSON.stringify(found));
     localStorage.setItem("sunset_pick", JSON.stringify([...picked].slice(-300)));
+    localStorage.setItem("sunset_eggs", JSON.stringify([...eggsFound]));
   } catch (e) {}
 }
 
@@ -100,6 +104,8 @@ const terrain = new TerrainSystem(scene);
 terrain.setEnv(envRefl.texture, 0);   // 先解析近似；第一轮立方体面拍完后切到实拍倒影
 mark("terrain");
 const veg = new Vegetation(scene, { isPicked: (id) => picked.has(id), radius: TOUCH ? 3 : 5 });
+const wonders = new Wonders(scene);   // v2.14.0 彩蛋：飞瀑 / 回声洞（固定景点，随 prepareShaders 一起预编译）
+mark("wonders");
 const VIEW_AHEAD = Math.ceil(quality.fogFar / 240) + 1;   // 地形前方分段数（覆盖到雾的尽头）
 mark("veg");
 const peers = new PeerViews(scene);
@@ -556,8 +562,8 @@ function update(dt) {
   }
   const moving = spd > 0.08;
   if (moving) {
-    const nx = cam.x + vx * sp * spd * dt, nz = cam.z + vz * sp * spd * dt;
-    const pz = W.pathX(nz), off = nx - pz;
+    let nx = cam.x + vx * sp * spd * dt, nz = cam.z + vz * sp * spd * dt;
+    let pz = W.pathX(nz); const off = nx - pz;
     let hx = nx, hitWall = false, hitFence = false;
     /* 临溪/陡坡一侧的木护栏：只当一堵「墙」——挡的是**这一次移动跨过了栏杆线**（路内侧 ↔ 栏杆外侧）。
        ★ 以前只要落点在 flim 之外就硬把人拉回 flim：绕过护栏外侧散步、或沿缺口走到栏外后顺着走，
@@ -583,6 +589,11 @@ function update(dt) {
         const wall = side * 60, a = oldO - wall, c2 = newO - wall;
         if (Math.abs(c2) < 30 && (a * c2 < 0 || (a === 0 && c2 !== 0))) { hx = pz + wall + (a > 0 ? 0.6 : -0.6); hitFence = true; }
       }
+    }
+    // 彩蛋景点碰撞（v2.14.0）：回声洞的巨石外壳是实心的、洞厅是走廊；从洞里撞墙贴墙滑，从外面撞石被挡住
+    {
+      const mcl = W.marvelClamp(cam.x, cam.z, hx, nz);
+      if (mcl[0] !== hx || mcl[1] !== nz) { hx = mcl[0]; nz = mcl[1]; pz = W.pathX(nz); }
     }
     const off2 = hx - pz;
     if (Math.abs(off2) > W.BOUND) { hx = pz + Math.sign(off2) * W.BOUND; hitWall = true; }
@@ -629,6 +640,23 @@ function update(dt) {
       }
     }
   }
+  // 彩蛋景点（v2.14.0）：走近水潭 / 走进洞厅时一次性提示「发现隐藏景点」（之后再靠近不重复弹；与地貌飘字无关）
+  for (const wf of W.WATERFALLS) {
+    if (eggsFound.has("wf")) continue;
+    const dx = cam.x - wf.x, dz = cam.z - wf.z;
+    if (dx * dx + dz * dz < 165 * 165) {
+      eggsFound.add("wf"); save(); audio.sfxEgg();
+      toast("彩蛋 · 你找到了隐藏的 <b>" + wf.name + "</b>");
+    }
+  }
+  for (const cv of W.CAVES) {
+    if (eggsFound.has("cv")) continue;
+    const lx = cam.z - cv.z, lz = -(cam.x - cv.x);
+    if (lz > -158 && lz < 34 && Math.abs(lx) < 58) {
+      eggsFound.add("cv"); save(); audio.sfxEgg();
+      toast("彩蛋 · 你找到了隐藏的 <b>" + cv.name + "</b>");
+    }
+  }
   // 提示
   const hintEl = $("hint");
   if (nearBench || sitting) {
@@ -641,13 +669,16 @@ function update(dt) {
   // 声音（v2.10.0：声景随位置走——溪水/湖浪/林间鸟鸣/夜间蛙鸣与猫头鹰）
   {
     const zc = cam.z, xc = cam.x;
-    const envS = { creek: 0, lake: 0, forest: 0, meadow: 0 };
+    const envS = { creek: 0, lake: 0, forest: 0, meadow: 0, fall: 0, cave: 0 };
     const cn = W.creekNear(zc);
     if (cn > 0.02) envS.creek = cn * W.clamp(1 - (Math.abs(xc - W.creekX(zc)) - W.CREEK_HALF * cn) / 300, 0, 1);
     const rn = W.riverNear(zc);
     if (rn > 0.02) envS.lake = rn * W.clamp(1 - (Math.abs(xc - W.riverX(zc)) - W.riverHalf(zc) * rn) / 420, 0, 1);
     envS.forest = Math.max(W.biomeConifer(zc), W.biomeAutumn(zc) * 0.85);
     envS.meadow = W.biomeMeadow(zc);
+    // v2.14.0 彩蛋声景：飞瀑的水声（靠近水潭渐起）、回声洞的洞穴低频（靠近洞口/洞厅）
+    for (const wf of W.WATERFALLS) envS.fall = Math.max(envS.fall, W.clamp(1 - (Math.hypot(xc - wf.x, zc - wf.z) - wf.R) / 620, 0, 1));
+    for (const cv of W.CAVES) envS.cave = Math.max(envS.cave, W.clamp(1 - (Math.hypot(xc - cv.x, zc - cv.z) - 70) / 260, 0, 1));
     audio.updateScene(envS);
     audio.ambient(anim, curSky, envS);
   }
@@ -701,6 +732,7 @@ function render(dt) {
     : { x: cam.x, gy: camGroundY, z: cam.z };
 
   const skyInfo = sky.update(activeCam.position, focus, clock, anim, curSky, scene.fog, dt);
+  wonders.update(anim, dt, activeCam, cam, curSky, skyInfo, scene.fog);   // v2.14.0 彩蛋：飞瀑/水潭/洞穴光柱与晶簇动画
 
   // 地形走廊（沿 z 方向分段维护，前方覆盖到雾的尽头）
   terrain.update(cam.z, VIEW_AHEAD);
@@ -870,7 +902,7 @@ window.__walk = {
       peers: net.peers.size, netOk: net.ok, peerViews: peers.views.size,
       topPan: { x: +topPan.x.toFixed(1), z: +topPan.z.toFixed(1) },
       chunks: veg.stats.chunks, fpsHint: 0,
-      speed: debugSpeed, biome: W.biomeNameAt(cam.z).name
+      speed: debugSpeed, biome: W.biomeNameAt(cam.z).name, eggs: [...eggsFound]
     };
   },
   start(opts = {}) {
@@ -936,5 +968,5 @@ window.__walk = {
       scale: h.object.scale ? [h.object.scale.x, h.object.scale.y, h.object.scale.z].map((v) => Math.round(v)) : null
     }));
   },
-  net, sky, terrain, veg, life, peers, cam, scene, renderer, envRefl, audio
+  net, sky, terrain, veg, life, peers, cam, scene, renderer, envRefl, audio, wonders
 };

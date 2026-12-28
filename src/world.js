@@ -364,7 +364,81 @@ export function groundH(x, z) {
     const wob = 0.84 + 0.32 * (0.5 + 0.5 * Math.sin(dx * 0.021 + bi * 1.3));   // 沿沟深浅不一
     h -= b.depth * p15 * fade * wob;
   }
+  /* —— 彩蛋地貌（v2.14.0）：飞瀑的水潭台地 / 回声洞的洞前平台（整平 + 水潭下挖，自定义岩体/水面盖住接缝） —— */
+  for (let wi = 0; wi < WATERFALLS.length; wi++) {
+    const wf = WATERFALLS[wi], dx = x - wf.x, dz = z - wf.z;
+    const r = Math.sqrt(dx * dx + dz * dz);
+    if (r > wf.R + 92) continue;
+    const rr = r / wf.R;
+    const target = rr < 1 ? wf.ySurf + 1.6 - (wf.depth + 1.6) * (1 - rr * rr) : wf.ySurf + 2.2;
+    const k = 1 - smooth(clamp((r - (wf.R + 6)) / 84, 0, 1));
+    h = lerp(h, target, k);
+  }
+  for (let ci = 0; ci < CAVES.length; ci++) {
+    const cv = CAVES[ci], lx = z - cv.z, lz = -(x - cv.x);
+    const e = Math.sqrt((lx / 188) * (lx / 188) + ((lz + 92) / 158) * ((lz + 92) / 158));
+    if (e < 1.07) {
+      const k = 1 - smooth(clamp((e - 0.78) / 0.29, 0, 1));
+      h = lerp(h, cv.floorY - 1.4, k);
+    }
+  }
   return h;
+}
+
+/* ------------------------------ 彩蛋：飞瀑 / 回声洞（v2.14.0） ------------------------------
+   两个不在路边的隐藏景点（世界坐标固定，各自在路右侧 240 左右；不走主路也能远远看见）：
+     · 飞瀑（z=60800，峡谷段）：路右台地上的水潭 + 从崖壁跌落的瀑布。groundH 在池心周围整出一块台地并下挖潭盆；
+       岩壁、水帘、水潭、水雾、彩虹由 src/wonders.js 用世界坐标拼装（不依赖区块流式，始终在场）。
+     · 回声洞（z=48000，秋色林平原）：路右一座长满苔藓的巨石堆，正面留一个洞口通向约 5m 深的洞厅；
+       groundH 把巨石脚下整平为洞前平台（比地面低 1.4 给地形网格垫底），surfaceH 在洞内/洞口走洞厅地面；
+       marvelClamp() 把巨石外壳当实心、洞厅当走廊做简单碰撞（只能从洞口进出）。
+   彩蛋区的植被清空（marvelClear），两枚隐藏小发现（虹彩石 / 萤石）在 getGenChunk 末尾补进所属区块。 */
+const WF_Z = 60800;
+export const WATERFALLS = [(() => {
+  const ySurf = roadBaseH(WF_Z) + 26;      // 池面比路面高 26（约 0.7m 的台地水潭）
+  return { t: "waterfall", name: "飞瀑", z: WF_Z, side: 1, x: pathX(WF_Z) + 240, R: 86, depth: 24, ySurf, topY: ySurf + 286, seed: 7721 };
+})()];
+const CV_Z = 48000;
+export const CAVES = [(() => {
+  const floorY = roadBaseH(CV_Z) + 11.2;   // 洞厅地面比路面高 11（约 0.3m，与两侧缓坡自然接上）
+  return { t: "cave", name: "回声洞", z: CV_Z, side: 1, x: pathX(CV_Z) + 238, floorY, seed: 9917 };
+})()];
+const EGG_PICKS = (() => {
+  const wf = WATERFALLS[0], cv = CAVES[0];
+  return [
+    { t: "pick", id: "egg:rainbow", k: 11, x: wf.x - 76, z: wf.z - 58, seed: 0.37, egg: 1 },   // 潭边浅滩
+    { t: "pick", id: "egg:fluor", k: 10, x: cv.x + 128, z: cv.z + 20, seed: 0.63, egg: 1 }      // 洞厅深处（local x=20, z=-128）
+  ];
+})();
+/** 彩蛋区清场：飞瀑（池 + 台地 + 崖脚，半径 R+92）与回声洞（巨石与洞前平台，椭圆 205×175，中心后移）内不长植被、不摆随机物件 */
+export function marvelClear(x, z) {
+  for (let i = 0; i < WATERFALLS.length; i++) {
+    const wf = WATERFALLS[i], dx = x - wf.x, dz = z - wf.z;
+    if (dx * dx + dz * dz < (wf.R + 92) * (wf.R + 92)) return true;
+  }
+  for (let i = 0; i < CAVES.length; i++) {
+    const cv = CAVES[i], lx = z - cv.z, lz = -(x - cv.x);
+    const e = (lx / 206) * (lx / 206) + ((lz + 100) / 176) * ((lz + 100) / 176);
+    if (e < 1) return true;
+  }
+  return false;
+}
+/** 彩蛋碰撞（v2.14.0）：回声洞的巨石外壳是实心的，洞厅是一条走廊（只能从洞口进出、不能穿墙）。返回修正后的 [x, z]。 */
+export function marvelClamp(ox, oz, nx, nz) {
+  for (let i = 0; i < CAVES.length; i++) {
+    const cv = CAVES[i];
+    let lx = nz - cv.z, lz = -(nx - cv.x);
+    const olx = oz - cv.z, olz = -(ox - cv.x);
+    const ex = lx / 200, ez = (lz + 102) / 180;
+    if (ex * ex + ez * ez >= 1) continue;                 // 在巨石轮廓之外
+    const inTunnel = (x, z) => z > -152 && z < 86 && Math.abs(x) <= 42;
+    if (inTunnel(lx, lz)) continue;                       // 洞厅走廊内自由行走
+    if (inTunnel(olx, olz)) {
+      const clz = clamp(lz, -150, 86), clx = clamp(lx, -42, 42);
+      nx = cv.x - clz; nz = cv.z + clx;                   // 在洞里撞墙 → 贴墙滑
+    } else { nx = ox; nz = oz; }                          // 从外面撞上巨石 → 挡住
+  }
+  return [nx, nz];
 }
 
 export function riverSurf(z) { return hillsH(riverX(z), z) - 4; }
@@ -389,6 +463,15 @@ export function deckYAt(x, z) {
 export function surfaceH(x, z) {
   const d = deckYAt(x, z); if (d > -1e8) return d;
   const b = bridgeDeckY(x, z); if (b > -1e8) return b;   // v2.13.1：木桥面
+  // v2.14.0 彩蛋：回声洞洞厅/洞口走洞厅地面；飞瀑水潭里按「涉水到小腿」给高度（不沉到潭底）
+  for (let i = 0; i < CAVES.length; i++) {
+    const cv = CAVES[i], lx = z - cv.z, lz = -(x - cv.x);
+    if (lz > -182 && lz < 46 && Math.abs(lx) < 64) return cv.floorY;
+  }
+  for (let i = 0; i < WATERFALLS.length; i++) {
+    const wf = WATERFALLS[i], dx = x - wf.x, dz = z - wf.z;
+    if (dx * dx + dz * dz < (wf.R + 3) * (wf.R + 3)) return Math.max(groundH(x, z), wf.ySurf - 10);
+  }
   return groundH(x, z);
 }
 
@@ -568,7 +651,9 @@ export const PICKS = [
   { n: "小石子", d: "很适合在水面打水漂。", ic: "◆", c: "#b9b6a6" },
   { n: "蒲公英", d: "轻轻一吹就散成了小伞。", ic: "✽", c: "#f0e6b0" },
   { n: "贝壳", d: "湖岸冲上来的小贝壳，内壁还留着淡淡的珠光。", ic: "◐", c: "#f0e2d0" },   // v2.10.0：湖/河岸
-  { n: "秋叶", d: "叶脉还很清楚的一片落叶，被风夹进了书里。", ic: "❧", c: "#e0a45e" }       // v2.10.0：秋色林
+  { n: "秋叶", d: "叶脉还很清楚的一片落叶，被风夹进了书里。", ic: "❧", c: "#e0a45e" },       // v2.10.0：秋色林
+  { n: "萤石", d: "洞壁深处透出的冷光，像把一小块夜色攥在了手心里。", ic: "◆", c: "#7af2e2" },   // v2.14.0：回声洞彩蛋
+  { n: "虹彩石", d: "被瀑布的水雾磨得圆润，对着光会翻出七种颜色。", ic: "◈", c: "#ffd08a" }        // v2.14.0：飞瀑彩蛋
 ];
 /* 小发现按「所在生态」挑种类（v2.10.0）：湖边多贝壳/卵石/羽毛，针叶林多松果/蘑菇，秋色林多落叶/橡果，草甸多野花/四叶草/蒲公英，溪谷多卵石/四叶草 */
 function pickKindAt(x, z, r) {
@@ -581,7 +666,7 @@ function pickKindAt(x, z, r) {
   if (au > 0.35) addW({ 9: 0.40 * au, 5: 0.22 * au, 1: 0.22 * au, 4: 0.16 * au });
   if (md > 0.35) addW({ 0: 0.30 * md, 4: 0.24 * md, 7: 0.24 * md, 3: 0.10 * md, 6: 0.12 * md });
   let tot = 0; for (let i = 0; i < n; i++) tot += w[i];
-  if (tot < 0.05) return Math.floor(r * n) % n;
+  if (tot < 0.05) return Math.floor(r * 10) % 10;   // 随机只从 10 种常规小发现里挑；萤石(10)/虹彩石(11) 只在彩蛋点固定出现
   let acc = 0, k = 0;
   for (let i = 0; i < n; i++) { acc += w[i]; if (w[i] > 0) k = i; if (r * tot <= acc) break; }
   return w[k] > 0 ? k : 0;
@@ -1094,6 +1179,17 @@ export function getGenChunk(cx, cz) {
       : o.t === "cairn" ? 18 : o.t === "birdhouse" ? 16 : o.t === "sapling" ? 16
       : (o.t === "tuft" || o.t === "flower" || o.t === "fern" || o.t === "reed") ? 12 : 0;
     if (lim && cabinTrailDist(o.x, o.z) < lim) objs.splice(i, 1);
+  }
+  // 彩蛋区（v2.14.0）：飞瀑/回声洞范围里清掉自然物件与随机小发现（道路设施照常保留），换成一枚固定的隐藏小发现
+  for (let i = objs.length - 1; i >= 0; i--) {
+    const o = objs[i];
+    if (o.t === "lamp" || o.t === "bench" || o.t === "sign" || o.t === "milestone" || o.t === "pier" || o.t === "cabin"
+      || o.t === "bridge" || o.t === "fingerpost" || o.t === "picnic" || o.t === "steps") continue;
+    if (marvelClear(o.x, o.z)) objs.splice(i, 1);
+  }
+  for (let i = 0; i < EGG_PICKS.length; i++) {
+    const ep = EGG_PICKS[i];
+    if (ep.x >= x0 && ep.x < x0 + CG && ep.z >= z0 && ep.z < z0 + CG) objs.push(ep);
   }
   c = { objs };
   genCache.set(key, c);

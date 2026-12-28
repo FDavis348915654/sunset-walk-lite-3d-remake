@@ -1,6 +1,6 @@
 {
   "name": "sunset-walk-lite-3d-remake",
-  "version": "2.13.0",
+  "version": "2.14.0",
   "private": true,
   "type": "module",
   "description": "走到日落 · Three.js 重制版 — 第一人称散步模拟器（Three.js 实时渲染 + 同源 WebSocket 联机）",

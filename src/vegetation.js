@@ -8,7 +8,7 @@ import {
   VEG, CG, CH, HALF, TAU, clamp, lerp, mix, groundH, pathX, getGenChunk, mulberry, PICKS, CREEK_HALF,
   ATM, GLSL_CLOUD, GLSL_SHADE_VERT, fenceModules, creekX, inWater, zoneAt2,
   creekNear, riverNear, riverX, riverHalf, biomeMeadow, biomeAutumn, biomeConifer,
-  riverSurf, creekSurf, pastureSideAt, pastureGapAt, FINGER_NAMES, cabinTrailAt, cabinTrailDist, landAt
+  riverSurf, creekSurf, pastureSideAt, pastureGapAt, FINGER_NAMES, cabinTrailAt, cabinTrailDist, landAt, marvelClear
 } from "./world.js";
 import { terrainSurfH, makeSurfSampler } from "./terrain.js";
 
@@ -299,6 +299,26 @@ function pickParts(k) {
       P("sph", 0xfbf3e6, 0, 3.3, 0.5, 3.0, 0.95, 2.2, 0, 0.4, 0),
       P("sph", 0xe9b9a8, -1.7, 2.7, 1.5, 1.0, 0.5, 1.2, 0, 0.2, 0),
       P("sph", 0xd8c2a8, 1.9, 2.5, -0.6, 1.0, 0.5, 1.3, 0, 0.8, 0)
+    ];
+    case 10: return [  // 萤石（v2.14.0 彩蛋）：一簇青绿六方晶柱 + 底座碎石
+      P("cyl", 0x5c7068, 0, 1.2, 0, 3.4, 1.4, 3.0),
+      P("cyl", 0x7af2e2, 0, 5.4, 0, 1.25, 8.4, 1.25, 0.16, 0.3, 0.22),
+      P("cyl", 0x9ff7ea, 1.7, 3.9, 0.8, 0.9, 5.6, 0.9, -0.35, 0.2, -0.36),
+      P("cyl", 0x5fe0d2, -1.7, 3.4, -0.5, 0.85, 4.8, 0.85, 0.30, 0.8, 0.34),
+      P("cyl", 0xb8fff4, 0.4, 8.9, -0.2, 0.55, 1.8, 0.55, 0.16, 0.3, 0.22),
+      P("sph", 0xd7fff8, -0.2, 10.1, -0.1, 0.72, 0.72, 0.72),
+      P("sph", 0xbfb3a4, 2.6, 1.0, -1.4, 1.5, 1.1, 1.3)
+    ];
+    case 11: return [  // 虹彩石（v2.14.0 彩蛋）：被水雾磨圆的乳白石 + 环绕的七色光点
+      P("sph", 0xe9e6dc, 0, 2.6, 0, 5.0, 3.3, 4.3, 0.1, 0.5, 0),
+      P("sph", 0xf6efe0, -1.1, 3.8, 0.6, 3.0, 1.9, 2.6, 0.1, 0.5, 0),
+      P("sph", 0xd8d4c8, 3.0, 1.5, 1.2, 2.4, 1.6, 2.0),
+      P("sph", 0xff8a8a, -2.6, 4.6, 1.5, 0.8, 0.8, 0.8),
+      P("sph", 0xffc47a, 0.4, 5.3, 2.2, 0.78, 0.78, 0.78),
+      P("sph", 0xf8ec8a, 2.8, 4.5, 1.2, 0.8, 0.8, 0.8),
+      P("sph", 0x9be89a, 1.5, 4.9, -2.0, 0.72, 0.72, 0.72),
+      P("sph", 0x8fd3f4, -1.2, 4.8, -2.1, 0.75, 0.75, 0.75),
+      P("sph", 0xbcaef2, -3.0, 3.6, -0.6, 0.7, 0.7, 0.7)
     ];
     case 9: return [   // 秋叶（v2.10.0）：平躺的金黄落叶 + 叶柄 + 叶脉
       P("sph", 0xdfa05a, 0, 1.6, 0, 5.8, 0.55, 3.5, 0, 0.35, 0.09),
@@ -2601,6 +2621,7 @@ export class Vegetation {
           const zz = zw + (t5 - 0.5) * 8;
           const xw = pathX(zz) + sd * (HALF + 1.0 + t * t * 15);
           if (cabinTrailDist(xw, zz) < 14) continue;    // v2.10.2/3：别长在木屋门前石子路上
+          if (marvelClear(xw, zz)) continue;            // v2.14.0：飞瀑/回声洞范围里不长草
           const gy = terrainSurfH(xw, zz);
           const k = 0.45 + t2 * 0.8;    // 比通用草簇矮一些、高低错落
           tufts.push({
@@ -2740,6 +2761,7 @@ export class Vegetation {
       const off = Math.abs(x - pathX(z));
       if (off < HALF + 4.2) continue;                          // 路面/路肩硬边不长
       if (cabinTrailDist(x, z) < 15) continue;                 // v2.10.2/3：木屋门前石子路上不长密草（路缘 → 门口，路半宽 ~12）
+      if (marvelClear(x, z)) continue;                         // v2.14.0：飞瀑/回声洞范围里不长密草
       const cn = creekNear(z), rn = riverNear(z);
       const cd = Math.abs(x - creekX(z)) - CREEK_HALF * cn;     // 离小溪实际水线距离（水面随权重收窄）
       if (cd < 3.5 && cn > 0.03) continue;                     // 溪谷段内的水面不长草（溪谷退场时没有水）
